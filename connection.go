@@ -622,18 +622,22 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	jobStart := time.Now()
 
 	for tried := 1; tried <= maxRetries && !conn.jobIsCancelled(); tried++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if tried > 1 {
+				conn.cancelJobOnContextError(ctx, id, headers, finalResponse)
+			}
+			finalResponse.Success = false
+			finalResponse.Message = ctxErr.Error()
+			return finalResponse, ctxErr
+		}
 		submitStart := trace.start()
 		responseJson, stream, err = getHTTPResponseJSON(ctx, headers, string(SubmitJobRequestPath), conn, jsonData)
 		if err != nil {
 			if trace.enabled {
 				trace.record(id.ID, "submit_job_error", submitStart, "attempt", tried, "error", err)
 			}
-			// The caller gave up: stop instead of retrying a request that
-			// will fail the same way.
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				finalResponse.Success = false
-				finalResponse.Message = err.Error()
-				return finalResponse, err
+			if ctxErr := conn.cancelJobOnContextError(ctx, id, headers, finalResponse); ctxErr != nil {
+				return finalResponse, ctxErr
 			}
 			lastErr = err
 			logger.WithContext(ctx).Errorf("submitJob exception, jobid: %v, tried %d/%d, error: %v", id.ID, tried, maxRetries, err)
@@ -713,6 +717,11 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		// unknown status or no status, retry
 		logger.WithContext(ctx).Errorf("unexpected submit response for jobid: %v, status: %v, tried %d/%d", id.ID, status, tried, maxRetries)
 		sleepIntervalMs = sleepWithBackoff(ctx, sleepIntervalMs)
+	}
+
+	// The context may have ended during the final retry backoff.
+	if ctxErr := conn.cancelJobOnContextError(ctx, id, headers, finalResponse); ctxErr != nil {
+		return finalResponse, ctxErr
 	}
 
 	// 作业已被取消，不再重试提交
@@ -843,6 +852,9 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 	exceptionSleepMs := 50
 
 	for {
+		if ctxErr := conn.cancelJobOnContextError(ctx, id, headers, finalResponse); ctxErr != nil {
+			return finalResponse, ctxErr
+		}
 		// check timeout
 		if conn.checkJobTimeout(timeout, startTime, id, headers) {
 			logger.WithContext(ctx).Errorf("job timeout, jobid: %v", id.ID)
@@ -858,6 +870,9 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 		if err != nil {
 			if trace.enabled {
 				trace.record(id.ID, "get_job_post_error", postStart, "poll", pollCount, "error", err)
+			}
+			if ctxErr := conn.cancelJobOnContextError(ctx, id, headers, finalResponse); ctxErr != nil {
+				return finalResponse, ctxErr
 			}
 			exceptionRetryCount++
 			logger.WithContext(ctx).Errorf("get job result error, jobid: %v, exception retry %d/%d: %v", id.ID, exceptionRetryCount, maxRetries, err)
@@ -882,6 +897,9 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 			if trace.enabled {
 				trace.record(id.ID, "get_job_read_error", readStart, "poll", pollCount, "error", err)
 			}
+			if ctxErr := conn.cancelJobOnContextError(ctx, id, headers, finalResponse); ctxErr != nil {
+				return finalResponse, ctxErr
+			}
 			exceptionRetryCount++
 			logger.WithContext(ctx).Errorf("read get job response error, jobid: %v, exception retry %d/%d: %v", id.ID, exceptionRetryCount, maxRetries, err)
 			if exceptionRetryCount > maxRetries {
@@ -903,6 +921,9 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 		if err != nil {
 			if trace.enabled {
 				trace.record(id.ID, "get_job_parse_error", parseStart, "poll", pollCount, "response_bytes", len(stream), "error", err)
+			}
+			if ctxErr := conn.cancelJobOnContextError(ctx, id, headers, finalResponse); ctxErr != nil {
+				return finalResponse, ctxErr
 			}
 			exceptionRetryCount++
 			logger.WithContext(ctx).Errorf("parse get job response error, jobid: %v, exception retry %d/%d: %v", id.ID, exceptionRetryCount, maxRetries, err)
@@ -985,7 +1006,7 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 		}
 
 		// sleep before next poll
-		time.Sleep(time.Duration(pollIntervalMs) * time.Millisecond)
+		sleepWithBackoff(ctx, pollIntervalMs)
 	}
 }
 
@@ -1035,7 +1056,33 @@ func (conn *ClickzettaConn) checkJobTimeout(timeout int, startTime time.Time, id
 	return false
 }
 
+// cancelJobOnContextError stops waiting without replacing the caller's error
+// with a transport or cleanup error. The server may have accepted the job even
+// if the submit response was interrupted, so cancellation is best effort.
+func (conn *ClickzettaConn) cancelJobOnContextError(ctx context.Context, id jobId, headers map[string]string, response *execResponse) error {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return nil
+	}
+	response.Success = false
+	response.Message = ctxErr.Error()
+	userAgent := cancelUserAgentByUser
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		userAgent = cancelUserAgentByTimeout
+	}
+	// Neither the caller nor the connection context may still be usable.
+	// Bound cleanup so an unavailable cancel endpoint cannot block forever.
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = conn.cancelJobWithContext(cancelCtx, id, headers, userAgent)
+	return ctxErr
+}
+
 func (conn *ClickzettaConn) cancelJob(id jobId, headers map[string]string, userAgent string) error {
+	return conn.cancelJobWithContext(conn.ctx, id, headers, userAgent)
+}
+
+func (conn *ClickzettaConn) cancelJobWithContext(ctx context.Context, id jobId, headers map[string]string, userAgent string) error {
 	account := clickzettaAccoount{
 		UserId: 0,
 	}
@@ -1055,7 +1102,7 @@ func (conn *ClickzettaConn) cancelJob(id jobId, headers map[string]string, userA
 		logger.WithContext(conn.ctx).Errorf("parses cancel job url path error: %v", err)
 		return err
 	}
-	res, err := conn.internal.Post(conn.ctx, url, headers, jsonValue, 0)
+	res, err := conn.internal.Post(ctx, url, headers, jsonValue, 0)
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("cancel job error: %v", err)
 		return err
