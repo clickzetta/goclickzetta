@@ -625,7 +625,7 @@ func (bw *BulkloadWriter) uploadFiles(files []string) error {
 	fullSQL := confSQL + putSQL
 
 	ctx := context.Background()
-	rows, err := bw.Connection.QueryContext(ctx, fullSQL, nil)
+	rows, err := bw.Connection.queryWithoutTransfer(ctx, fullSQL, nil)
 	if err != nil {
 		// Clean up all local files on PUT failure
 		for _, f := range files {

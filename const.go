@@ -128,10 +128,11 @@ type jobDesc struct {
 	JobTimeout           int64
 	UserAgent            string
 	Priority             int64
+	QueryTag             string
 }
 
 func (desc *jobDesc) properties() map[string]interface{} {
-	return map[string]interface{}{
+	props := map[string]interface{}{
 		"virtualCluster":       desc.VirtualCluster,
 		"type":                 desc.JobType,
 		"jobId":                desc.JobId.properties(),
@@ -142,6 +143,10 @@ func (desc *jobDesc) properties() map[string]interface{} {
 		"sqlJob":               desc.SQLJob.properties(),
 		"userAgent":            desc.UserAgent,
 	}
+	if desc.QueryTag != "" {
+		props["queryTag"] = desc.QueryTag
+	}
+	return props
 }
 
 type jobRequest struct {

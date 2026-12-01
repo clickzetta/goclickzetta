@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -284,7 +282,7 @@ func (c *BulkloadCommitter) PrepareCommit(committables []BulkLoadCommittable) er
 
 	logger.Info("Executing PUT SQL for stream:", c.MetaData.StreamInfo.GetStreamId())
 	ctx := context.Background()
-	rows, err := c.Connection.QueryContext(ctx, fullSQL, nil)
+	rows, err := c.Connection.queryWithoutTransfer(ctx, fullSQL, nil)
 	if err != nil {
 		return fmt.Errorf("PUT to table volume failed: %w", err)
 	}
@@ -528,37 +526,6 @@ func parsePutResultRows(rows driver.Rows) (*putResultInfo, error) {
 		result.VolumePaths = append(result.VolumePaths, resp.Ticket.Paths...)
 	}
 	return result, nil
-}
-
-func uploadFileViaPresignedURL(presignedURL string, localFilePath string) error {
-	file, err := os.Open(localFilePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	stat, err := file.Stat()
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequest("PUT", presignedURL, file)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = stat.Size()
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("upload returned HTTP %d", resp.StatusCode)
-	}
-	return nil
 }
 
 func cleanupLocalFile(path string) {
