@@ -15,6 +15,7 @@ type ConfigBool uint8
 type Config struct {
 	UserName       string // Username
 	Password       string // Password (requires User)
+	PAT            string // Personal Access Token; set either PAT or UserName+Password
 	Schema         string // Schema
 	Workspace      string // Workspace
 	VirtualCluster string // VirtualCluster
@@ -60,6 +61,11 @@ func (cfg *Config) normalize() error {
 
 	// If token is provided (magic_token), skip username/password validation
 	if cfg.Token != "" {
+		return nil
+	}
+
+	// If PAT is provided, only instance is required (no username/password).
+	if cfg.PAT != "" {
 		return nil
 	}
 
@@ -252,6 +258,8 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 			cfg.Workspace = value
 		case "magic_token", "token":
 			cfg.Token = value
+		case "pat":
+			cfg.PAT = value
 		default:
 			if cfg.Params == nil {
 				cfg.Params = make(map[string]*string)
