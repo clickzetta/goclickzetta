@@ -102,6 +102,14 @@ const defaultTokenRefresh = time.Hour
 const traceTimingFlag = "trace_timing"
 
 const (
+	// queryTagParam names the query tag in the DSN, in a statement prefix
+	// and in WithDriverFlags. It is sent as jobDesc.queryTag, not as a hint.
+	queryTagParam = "query_tag"
+	// maxQueryTagLength is the longest query tag accepted, in characters.
+	maxQueryTagLength = 1000
+)
+
+const (
 	maxResponseErrorCodeBytes    = 128
 	maxResponseErrorMessageBytes = 1024
 )
@@ -399,7 +407,7 @@ func formatJobFailure(jobID string, responseJson *fastjson.Value) string {
 func mergeDriverFlagHints(hints map[string]interface{}, flags DriverFlags, escapeMode sqlEscapeMode) {
 	for k, v := range flags {
 		switch k {
-		case "workspace", "virtualCluster", "schema", "catalog", traceTimingFlag:
+		case "workspace", "virtualCluster", "schema", "catalog", queryTagParam, traceTimingFlag:
 			// these are handled separately as structured request parameters
 			continue
 		default:
@@ -407,6 +415,20 @@ func mergeDriverFlagHints(hints map[string]interface{}, flags DriverFlags, escap
 		}
 	}
 	hints[stringLiteralEscapeModeHint] = string(escapeMode)
+}
+
+// stringEscapeMode resolves the string literal escaping convention: a driver
+// flag overrides the DSN, which overrides the default.
+func (conn *ClickzettaConn) stringEscapeMode(flags DriverFlags) (sqlEscapeMode, error) {
+	rawEscapeMode := defaultStringEscapeMode
+	if value, ok := flags[stringLiteralEscapeModeHint]; ok {
+		rawEscapeMode = value
+	} else if conn.cfg.Params != nil {
+		if value, ok := conn.cfg.Params[stringLiteralEscapeModeHint]; ok && value != nil {
+			rawEscapeMode = *value
+		}
+	}
+	return resolveStringEscapeMode(rawEscapeMode)
 }
 
 func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bindings []driver.NamedValue) (*execResponse, error) {
@@ -449,15 +471,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	// Resolve the escaping convention and declare it to the server for every
 	// statement, not only the interpolated ones: the server parses literals the
 	// application wrote by hand under the same mode.
-	rawEscapeMode := defaultStringEscapeMode
-	if value, ok := flags[stringLiteralEscapeModeHint]; ok {
-		rawEscapeMode = value
-	} else if conn.cfg.Params != nil {
-		if value, ok := conn.cfg.Params[stringLiteralEscapeModeHint]; ok && value != nil {
-			rawEscapeMode = *value
-		}
-	}
-	escapeMode, err := resolveStringEscapeMode(rawEscapeMode)
+	escapeMode, err := conn.stringEscapeMode(flags)
 	if err != nil {
 		return nil, fmt.Errorf("bind query parameters: %w", err)
 	}
@@ -484,6 +498,14 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		}
 	}
 
+	// query_tag goes out as jobDesc.queryTag, not as a hint. WithDriverFlags
+	// overrides the statement prefix, which overrides the DSN; an empty value
+	// counts as not set and leaves the lower-priority source in place.
+	queryTag := ""
+	if v, ok := conn.cfg.Params[queryTagParam]; ok && v != nil && *v != "" {
+		queryTag = *v
+	}
+
 	settings := multiQueries[:len(multiQueries)-1]
 	for i, hint := range settings {
 		key, value, err := parsePrefixHint(hint)
@@ -498,9 +520,21 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 			sdkJobTimeout = timeout
 			continue
 		}
+		if strings.EqualFold(key, queryTagParam) {
+			if tag := unquotePrefixValue(value); tag != "" {
+				queryTag = tag
+			}
+			continue
+		}
 		hints[key] = value
 	}
 	mergeDriverFlagHints(hints, flags, escapeMode)
+	if v, ok := flags[queryTagParam]; ok && v != "" {
+		queryTag = v
+	}
+	if n := utf8.RuneCountInString(queryTag); n > maxQueryTagLength {
+		return nil, fmt.Errorf("query_tag is %d characters long, the limit is %d", n, maxQueryTagLength)
+	}
 
 	// The server holds a HYBRID submit for up to submitHold seconds. A shorter
 	// sdk.job.timeout must shorten the hold, otherwise the job cannot be
@@ -590,6 +624,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		JobTimeout:           3000,
 		UserAgent:            clientIP(conn.cfg.Service),
 		Priority:             0,
+		QueryTag:             queryTag,
 	}
 
 	request := jobRequest{
@@ -1235,6 +1270,16 @@ func (conn *ClickzettaConn) ExecContext(
 	if conn.internal == nil {
 		return nil, driver.ErrBadConn
 	}
+	if mode, ok := conn.volumeTransferMode(ctx, query); ok {
+		transfer, err := runVolumeTransfer(ctx, conn.volumeExec, query, args, mode)
+		if err != nil {
+			return nil, err
+		}
+		return &clickzettaResult{
+			queryID: transfer.JobID,
+			status:  queryStatus(QueryStatusComplete),
+		}, nil
+	}
 	data, err := conn.exec(ctx, query, true, false, false, args)
 	if err != nil {
 		logger.WithContext(ctx).Errorf("exec sql failed, query_length=%d, args_count=%d, error=%v", len(query), len(args), err)
@@ -1259,7 +1304,104 @@ func (conn *ClickzettaConn) ExecContext(
 	return result, nil
 }
 
+// QueryContext runs query and returns its rows. A PUT or GET statement is
+// carried out as a file transfer and returns one row per file.
 func (conn *ClickzettaConn) QueryContext(
+	ctx context.Context,
+	query string,
+	args []driver.NamedValue) (
+	driver.Rows, error) {
+	if conn.internal == nil {
+		return nil, driver.ErrBadConn
+	}
+	if mode, ok := conn.volumeTransferMode(ctx, query); ok {
+		transfer, err := runVolumeTransfer(ctx, conn.volumeExec, query, args, mode)
+		if err != nil {
+			return nil, err
+		}
+		return transfer.rows(), nil
+	}
+	return conn.queryWithoutTransfer(ctx, query, args)
+}
+
+// volumeTransferMode reports whether the statement execInternal would run for
+// query is a PUT or GET, and the escape mode to transfer it with. A mode that
+// does not resolve is left to the regular path, which reports it.
+func (conn *ClickzettaConn) volumeTransferMode(ctx context.Context, query string) (sqlEscapeMode, bool) {
+	mode, err := conn.stringEscapeMode(GetDriverFlags(ctx))
+	if err != nil {
+		return "", false
+	}
+	statements := splitSQL(query, mode)
+	if len(statements) == 0 {
+		return "", false
+	}
+	return mode, isVolumeTransferStatement(statements[len(statements)-1])
+}
+
+// isVolumeTransferStatement reports whether statement, after leading space and
+// comments, starts with the keyword PUT or GET followed by white space.
+func isVolumeTransferStatement(statement string) bool {
+	s := strings.TrimSpace(statement)
+	for {
+		switch {
+		case strings.HasPrefix(s, "--"):
+			newline := strings.IndexByte(s, '\n')
+			if newline < 0 {
+				return false
+			}
+			s = strings.TrimSpace(s[newline+1:])
+		case strings.HasPrefix(s, "/*"):
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				return false
+			}
+			s = strings.TrimSpace(s[end+4:])
+		default:
+			if len(s) < 4 || !unicode.IsSpace(rune(s[3])) {
+				return false
+			}
+			return strings.EqualFold(s[:3], "put") || strings.EqualFold(s[:3], "get")
+		}
+	}
+}
+
+// volumeExec is the volumeExecFunc of PUT and GET: it submits query without
+// the transfer interception and returns the first column of the first row.
+func (conn *ClickzettaConn) volumeExec(ctx context.Context, query string, args []driver.NamedValue) (string, string, error) {
+	rows, err := conn.queryWithoutTransfer(ctx, query, args)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	jobID := ""
+	if r, ok := rows.(*clickzettaRows); ok {
+		jobID = r.queryID
+	}
+	columns := rows.Columns()
+	if len(columns) == 0 {
+		return "", jobID, fmt.Errorf("job %s returned no result columns", jobID)
+	}
+	dest := make([]driver.Value, len(columns))
+	if err := rows.Next(dest); err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", jobID, fmt.Errorf("job %s returned no result rows", jobID)
+		}
+		return "", jobID, err
+	}
+	switch v := dest[0].(type) {
+	case string:
+		return v, jobID, nil
+	case []byte:
+		return string(v), jobID, nil
+	default:
+		return "", jobID, fmt.Errorf("job %s returned %T in the first column, want a string", jobID, dest[0])
+	}
+}
+
+// queryWithoutTransfer is QueryContext without the PUT/GET interception: a
+// PUT or GET returns the server's outcome row as is.
+func (conn *ClickzettaConn) queryWithoutTransfer(
 	ctx context.Context,
 	query string,
 	args []driver.NamedValue) (
@@ -1670,4 +1812,17 @@ func parsePrefixHint(hint string) (key, value string, err error) {
 		return "", "", fmt.Errorf("only the last statement may be SQL; the statements before it must be <name>=<value> settings (got %d characters that are not one)", len(s))
 	}
 	return key, strings.TrimSpace(value), nil
+}
+
+// unquotePrefixValue removes one pair of matching single or double quotes
+// around a prefix setting value, as JDBC does for SET query_tag. A value that
+// is not wrapped in a matching pair is returned unchanged.
+func unquotePrefixValue(value string) string {
+	if len(value) >= 2 {
+		first, last := value[0], value[len(value)-1]
+		if first == last && (first == '\'' || first == '"') {
+			return value[1 : len(value)-1]
+		}
+	}
+	return value
 }

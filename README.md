@@ -191,6 +191,12 @@ The mode also decides where a string literal ends while the driver scans the sta
 
 The `r`/`R` prefix is recognised while scanning. A raw string processes no escapes, so `r'C:\'` is a complete literal holding one backslash and `length(r'a\\b')` is 4 — the mode does not apply inside one. This matters for statements such as `COPY INTO ... ('escape'=r'\')`, whose literal ends with a backslash. A quote directly behind a name that happens to end in `r` is not treated as a prefix.
 
+* **query_tag**: A tag attached to every job submitted on the connection, sent to the server as `jobDesc.queryTag` (the same field the Java driver uses), so jobs can be found by tag in job history. It is at most 1000 characters long; a longer tag is rejected before the job is submitted. The tag can also be set per statement:
+  * with a prefix setting in front of the statement, such as `set query_tag='nightly_etl'; select 1` or `query_tag=nightly_etl; select 1`. The name is matched case-insensitively and one pair of matching single or double quotes around the value is removed. The prefix is consumed by the driver and is not sent as a hint;
+  * through `WithDriverFlags(ctx, goclickzetta.DriverFlags{"query_tag": "nightly_etl"})`.
+
+  When several are present, `WithDriverFlags` wins over the statement prefix, which wins over the DSN. An empty value counts as not set and leaves the lower-priority source in place. A `SET query_tag=...` statement executed on its own is sent to the server as ordinary SQL; the driver does not remember it on the connection, because `database/sql` may run the next statement on a different connection.
+
 ### String Bindings
 
 A `string` binding must be valid UTF-8. Invalid bytes are rejected with an error rather than being sent, because the request is JSON-encoded on the way out and `encoding/json` would silently replace them with U+FFFD. Pass such data as `[]byte` instead.
@@ -236,6 +242,48 @@ The caller owns the safety of that fragment; never build a `RawSQLValue` from un
 > A `time.Time` binding now carries its zone offset into the literal, where earlier versions emitted a bare wall clock. This one changes data rather than raising an error: writing a value whose zone differs from the server session zone into a `TIMESTAMP` (`TIMESTAMP_LTZ`) column now stores the instant the value denotes, not the same wall clock reinterpreted in the server's zone. Call `In()` if the previous rendering is what you want — see [Time Bindings](#time-bindings).
 
 When User use the Clickzetta driver to execute SQL and write batch data , must construct the DSN.
+
+## PUT and GET
+
+`PUT` uploads local files to a volume and `GET` downloads volume files to the local machine. Run them with `db.Query`, `db.Exec` or a prepared statement; the driver asks the server for presigned URLs and transfers the files itself, as the Java driver does.
+
+```go
+// Upload one file to the user volume, under the directory d.
+rows, err := db.Query("PUT '/tmp/a.csv' TO USER VOLUME SUBDIRECTORY 'd'")
+if err != nil {
+	log.Fatal(err)
+}
+defer rows.Close()
+for rows.Next() {
+	var source, target, status string
+	var sourceSize, targetSize int64
+	if err := rows.Scan(&source, &target, &sourceSize, &targetSize, &status); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(source, "->", target, status)
+}
+
+// Download it into /tmp/out/ (the directory is created if it is missing).
+if _, err := db.Exec("GET USER VOLUME FILE 'd/a.csv' TO '/tmp/out/'"); err != nil {
+	log.Fatal(err)
+}
+```
+
+A statement is treated as PUT or GET when its last statement, after leading comments, starts with `PUT` or `GET` (any case). Prefix settings such as `set query_tag='x'; PUT ...` are kept for every job the transfer submits.
+
+* **PUT**: a local path ending in `/` or `*` names a directory. The driver uploads every file under it, recursively; symbolic links to directories are not followed, links to files are uploaded. The `SOURCE_PREFIX` option is a prefix of the local path, such as `SOURCE_PREFIX = '/data/2024/'`: only files whose path starts with it are uploaded, and the server strips it from the path, so the directories below it are kept under the target subdirectory. Up to 8 files are uploaded at a time.
+* **GET**: if the local path is an existing directory or ends with a path separator, the file is written to that directory under its volume file name; otherwise it is written to the path itself.
+
+`Query` returns one row per file with these columns:
+
+| Column | PUT | GET |
+| --- | --- | --- |
+| `source` | local file path | volume file name |
+| `target` | volume file path | absolute local file path |
+| `source_size`, `target_size` (int64) | size of the local file | size of the downloaded file |
+| `status` | `SUCCEED` | `SUCCEED` |
+
+`Exec` performs the same transfer and returns a result whose query ID is the job ID of the PUT or GET. If the server reports the job as failed, or any file fails to transfer, both return an error; the error lists every failed file and the job ID, and never contains the signature of a presigned URL. BulkLoad's internal PUTs are not affected.
 
 ## BulkLoad
 Users can use BulkLoad to write data to Clickzetta.BulkLoad has three modes: APPEND, OVERWRITE, and UPSERT. The default mode is APPEND.
