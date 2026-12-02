@@ -1751,12 +1751,18 @@ func (conn *ClickzettaConn) token(ctx context.Context) string {
 	return conn.cfg.Token
 }
 
-// login calls loginSingle with the configured user and returns the token.
+// login calls loginSingle and returns a session token. When a PAT is set it
+// sends {accessToken, instanceName}; otherwise it sends {username, password,
+// instanceName}, as JDBC does.
 func (conn *ClickzettaConn) login(ctx context.Context) (string, error) {
 	config := conn.cfg
 	loginPrarams := make(map[string]string)
-	loginPrarams["username"] = config.UserName
-	loginPrarams["password"] = config.Password
+	if config.PAT != "" {
+		loginPrarams["accessToken"] = config.PAT
+	} else {
+		loginPrarams["username"] = config.UserName
+		loginPrarams["password"] = config.Password
+	}
 	loginPrarams["instanceName"] = config.Instance
 
 	url, _ := url.Parse(config.Service + string(GetTokenPath))
