@@ -1699,8 +1699,11 @@ func connect(dsn string) (*ClickzettaConn, error) {
 }
 
 func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, error) {
+	// Connector.Connect's ctx only bounds connection setup; detach conn.ctx from
+	// it so canceling or expiring the opening request cannot poison pooled reuse
+	// (token refresh, cancelJob, GateWayCall, etc.).
 	conn := &ClickzettaConn{
-		ctx: ctx,
+		ctx: context.Background(),
 		cfg: &config,
 	}
 
