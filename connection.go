@@ -572,10 +572,15 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 
 	for tried := 1; tried <= maxRetries; tried++ {
 		submitStart := trace.start()
-		responseJson, stream, err = GetHttpResponseMsgToJson(headers, string(SubmitJobRequestPath), conn, jsonData)
+		responseJson, stream, err = getHTTPResponseJSON(ctx, headers, string(SubmitJobRequestPath), conn, jsonData)
 		if err != nil {
 			if trace.enabled {
 				trace.record(id.ID, "submit_job_error", submitStart, "attempt", tried, "error_type", safeErrorType(err))
+			}
+			if ctx.Err() != nil {
+				finalResponse.Success = false
+				finalResponse.Message = err.Error()
+				return finalResponse, err
 			}
 			lastErr = err
 			logger.WithContext(ctx).Errorf("submitJob exception, jobid: %v, tried %d/%d, error: %v", id.ID, tried, maxRetries, err)
@@ -917,12 +922,16 @@ func (conn *ClickzettaConn) retryGetResult(ctx context.Context, id jobId, header
 }
 
 func GetHttpResponseMsgToJson(headers map[string]string, path string, connection *ClickzettaConn, jsonData []byte) (*fastjson.Value, []byte, error) {
+	return getHTTPResponseJSON(connection.ctx, headers, path, connection, jsonData)
+}
+
+func getHTTPResponseJSON(ctx context.Context, headers map[string]string, path string, connection *ClickzettaConn, jsonData []byte) (*fastjson.Value, []byte, error) {
 	url, err := url.Parse(connection.cfg.Service + path)
 	if err != nil {
 		logger.WithContext(connection.ctx).Errorf("GetHttpResponseMsgToJson error:%v", err)
 		return nil, nil, err
 	}
-	res, err := connection.internal.Post(connection.ctx, url, headers, jsonData, 0)
+	res, err := connection.internal.Post(ctx, url, headers, jsonData, 0)
 
 	if err != nil {
 		logger.WithContext(connection.ctx).Errorf("GetHttpResponseMsgToJson  error: %v", err)
@@ -1595,8 +1604,10 @@ func connect(dsn string) (*ClickzettaConn, error) {
 }
 
 func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, error) {
+	// Connector.Connect's ctx only bounds connection setup; detach conn.ctx from
+	// it so canceling or expiring the opening request cannot poison pooled reuse.
 	conn := &ClickzettaConn{
-		ctx: ctx,
+		ctx: context.Background(),
 		cfg: &config,
 	}
 
