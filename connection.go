@@ -257,6 +257,7 @@ const (
 	errorCodeRequestStatusUnknown = "CZLH-60022"
 	errorCodeRequestNotSubmitted  = "CZLH-60023"
 	defaultMaxRetries             = 10
+	defaultArrowBatchSize         = 10000
 	// defaultSubmitHoldSeconds is how long the server may hold a HYBRID
 	// submit before answering with the job still running.
 	defaultSubmitHoldSeconds = 30
@@ -569,7 +570,14 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	// convert bindings to Arrow IPC binary data
 	arrowBinary := [][]byte{}
 	if useArrowBindings {
-		arrowBinary, err = convertBindingsToArrowBinary(bindings)
+		batchSize := defaultArrowBatchSize
+		if value := conn.cfg.Params["arrow_batch_size"]; value != nil {
+			batchSize, err = strconv.Atoi(strings.TrimSpace(*value))
+			if err != nil || batchSize <= 0 {
+				return nil, fmt.Errorf("invalid arrow_batch_size: want a positive integer")
+			}
+		}
+		arrowBinary, err = convertBindingsToArrowBinary(bindings, batchSize)
 		if err != nil {
 			logger.WithContext(conn.ctx).Errorf("failed to convert bindings to arrow format: %v", err)
 			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)

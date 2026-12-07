@@ -19,7 +19,7 @@ import (
 
 // convertBindingsToArrowBinary convert bindings to Arrow IPC binary data
 // bindings is a list of rows, each row contains multiple column values
-func convertBindingsToArrowBinary(bindings []driver.NamedValue) ([][]byte, error) {
+func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) ([][]byte, error) {
 	if len(bindings) == 0 {
 		return nil, nil
 	}
@@ -70,63 +70,33 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue) ([][]byte, error
 	}
 	schema := arrow.NewSchema(fields, nil)
 
-	batchSize := 5000
-	numChunks := (totalRows + batchSize - 1) / batchSize
+	numChunks := 1 + (totalRows-1)/batchSize
 	results := make([][]byte, numChunks)
-
 	var wg sync.WaitGroup
-	// use channel to limit concurrency, avoid memory increasing too fast, default using CPU cores
 	sem := make(chan struct{}, runtime.NumCPU())
-	// use channel to capture the first error
 	errChan := make(chan error, 1)
 
-	for i := 0; i < numChunks; i++ {
-		start := i * batchSize
-		end := start + batchSize
-		if end > totalRows {
-			end = totalRows
-		}
-
-		// if there is an error, stop starting new task
-		select {
-		case <-errChan:
-			goto Wait
-		default:
-		}
-
+	for chunkIndex := 0; chunkIndex < numChunks; chunkIndex++ {
+		start := chunkIndex * batchSize
+		end := start + min(batchSize, totalRows-start)
+		sem <- struct{}{}
 		wg.Add(1)
-		go func(chunkIdx int, start, end int) {
+		go func() {
 			defer wg.Done()
-
-			// get token
-			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			// check if there is an error
-			select {
-			case <-errChan:
-				return
-			default:
-			}
-
-			chunkRows := rows[start:end]
-			buf, err := processChunk(chunkRows, schema, mem)
+			buf, err := processChunk(rows[start:end], schema, mem)
 			if err != nil {
-				// try to write error, if there is an error, ignore it
 				select {
 				case errChan <- err:
 				default:
 				}
 				return
 			}
-			results[chunkIdx] = buf
-		}(i, start, end)
+			results[chunkIndex] = buf
+		}()
 	}
-
-Wait:
 	wg.Wait()
-
-	// check if there is an error
 	select {
 	case err := <-errChan:
 		return nil, err
