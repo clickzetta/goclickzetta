@@ -6,9 +6,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"reflect"
-	"runtime"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -70,73 +68,24 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue) ([][]byte, error
 	}
 	schema := arrow.NewSchema(fields, nil)
 
-	batchSize := 5000
-	numChunks := (totalRows + batchSize - 1) / batchSize
-	results := make([][]byte, numChunks)
-
-	var wg sync.WaitGroup
-	// use channel to limit concurrency, avoid memory increasing too fast, default using CPU cores
-	sem := make(chan struct{}, runtime.NumCPU())
-	// use channel to capture the first error
-	errChan := make(chan error, 1)
-
-	for i := 0; i < numChunks; i++ {
-		start := i * batchSize
-		end := start + batchSize
-		if end > totalRows {
-			end = totalRows
+	const batchSize = 5000
+	var buf bytes.Buffer
+	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
+	for start := 0; start < totalRows; start += batchSize {
+		end := min(start+batchSize, totalRows)
+		if err := writeArrowBatch(writer, rows[start:end], schema, mem); err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("write arrow record: %w", err)
 		}
-
-		// if there is an error, stop starting new task
-		select {
-		case <-errChan:
-			goto Wait
-		default:
-		}
-
-		wg.Add(1)
-		go func(chunkIdx int, start, end int) {
-			defer wg.Done()
-
-			// get token
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			// check if there is an error
-			select {
-			case <-errChan:
-				return
-			default:
-			}
-
-			chunkRows := rows[start:end]
-			buf, err := processChunk(chunkRows, schema, mem)
-			if err != nil {
-				// try to write error, if there is an error, ignore it
-				select {
-				case errChan <- err:
-				default:
-				}
-				return
-			}
-			results[chunkIdx] = buf
-		}(i, start, end)
+	}
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("close arrow stream: %w", err)
 	}
 
-Wait:
-	wg.Wait()
-
-	// check if there is an error
-	select {
-	case err := <-errChan:
-		return nil, err
-	default:
-	}
-
-	return results, nil
+	return [][]byte{buf.Bytes()}, nil
 }
 
-func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocator) ([]byte, error) {
+func writeArrowBatch(writer *ipc.Writer, rows [][]interface{}, schema *arrow.Schema, mem memory.Allocator) error {
 	numCols := len(schema.Fields())
 	numRows := len(rows)
 
@@ -167,16 +116,7 @@ func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocat
 		defer arr.Release()
 	}
 
-	var buf bytes.Buffer
-	// use ZSTD compression
-	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
-	defer writer.Close()
-
-	if err := writer.Write(record); err != nil {
-		return nil, fmt.Errorf("failed to write arrow record: %w", err)
-	}
-
-	return buf.Bytes(), nil
+	return writer.Write(record)
 }
 
 // createBuilderFromType creates a Builder based on arrow.DataType

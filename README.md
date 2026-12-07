@@ -169,7 +169,7 @@ ${username}:${pwd}@${protocol}(${service})/${schema}?virtualCluster=${vc}&worksp
 
 Additional parameters can be appended to the DSN as query string key-value pairs and are stored in `Config.Params`. Currently supported optional parameters:
 
-* **separate_params**: When set to `true`, INSERT statements will send parameter bindings as Arrow IPC binary data instead of interpolating them into the SQL string. This is recommended for bulk INSERT operations as it avoids SQL injection risks and improves performance. Default value is `false`.
+* **separate_params**: When set to `true`, INSERT statements with batch bindings send one Arrow IPC stream in `binaryValues.inputs`. The stream contains one or more record batches of up to 5,000 rows each. Scalar bindings still use SQL interpolation. Default value is `false`.
 
 Example DSN with `separate_params`:
 ```
