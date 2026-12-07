@@ -72,31 +72,57 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 
 	numChunks := 1 + (totalRows-1)/batchSize
 	results := make([][]byte, numChunks)
+
 	var wg sync.WaitGroup
+	// use channel to limit concurrency, avoid memory increasing too fast, default using CPU cores
 	sem := make(chan struct{}, runtime.NumCPU())
+	// use channel to capture the first error
 	errChan := make(chan error, 1)
 
-	for chunkIndex := 0; chunkIndex < numChunks; chunkIndex++ {
-		start := chunkIndex * batchSize
+	for i := 0; i < numChunks; i++ {
+		start := i * batchSize
 		end := start + min(batchSize, totalRows-start)
-		sem <- struct{}{}
+
+		// if there is an error, stop starting new task
+		select {
+		case <-errChan:
+			goto Wait
+		default:
+		}
+
 		wg.Add(1)
-		go func() {
+		go func(chunkIdx int, start, end int) {
 			defer wg.Done()
+
+			// get token
+			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			buf, err := processChunk(rows[start:end], schema, mem)
+			// check if there is an error
+			select {
+			case <-errChan:
+				return
+			default:
+			}
+
+			chunkRows := rows[start:end]
+			buf, err := processChunk(chunkRows, schema, mem)
 			if err != nil {
+				// try to write error, if there is an error, ignore it
 				select {
 				case errChan <- err:
 				default:
 				}
 				return
 			}
-			results[chunkIndex] = buf
-		}()
+			results[chunkIdx] = buf
+		}(i, start, end)
 	}
+
+Wait:
 	wg.Wait()
+
+	// check if there is an error
 	select {
 	case err := <-errChan:
 		return nil, err
@@ -138,11 +164,14 @@ func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocat
 	}
 
 	var buf bytes.Buffer
+	// use ZSTD compression
 	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
 	defer writer.Close()
+
 	if err := writer.Write(record); err != nil {
 		return nil, fmt.Errorf("failed to write arrow record: %w", err)
 	}
+
 	return buf.Bytes(), nil
 }
 
