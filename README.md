@@ -149,10 +149,11 @@ ${username}:${pwd}@${protocol}(${service}/${schema}?virtualCluster=${vc}&workspa
 Additional parameters can be appended to the DSN as query string key-value pairs and are stored in `Config.Params`. Currently supported optional parameters:
 
 * **separate_params**: When set to `true`, INSERT statements will send parameter bindings as Arrow IPC binary data instead of interpolating them into the SQL string. This is recommended for bulk INSERT operations as it avoids SQL injection risks and improves performance. Default value is `false`.
+* **arrow_batch_size**: Maximum rows per Arrow record batch for batch INSERTs that use `separate_params`. Each batch is sent as its own IPC stream in `binaryValues.inputs` within the same SQL job. Accepts a positive integer. Defaults to `10000`.
 
 Example DSN with `separate_params`:
 ```
-${username}:${pwd}@${protocol}(${service}/${schema}?virtualCluster=${vc}&workspace=${workspace}&instance=${instanceName}&separate_params=true
+${username}:${pwd}@${protocol}(${service})/${schema}?virtualCluster=${vc}&workspace=${workspace}&instance=${instanceName}&separate_params=true&arrow_batch_size=5000
 ```
 
 * **cz.sql.string.literal.escape.mode**: How the driver escapes string literals it interpolates into a statement. The resolved mode is also sent to the server as a query hint of the same name, so both sides agree on how to read the literal. Accepted values:
