@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +19,28 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 )
 
-func TestArrowBindingsSubmitSingleStream(t *testing.T) {
+func TestArrowBindingsBatchSize(t *testing.T) {
+	cases := []struct {
+		name      string
+		batchSize string
+		wantRows  []int64
+	}{
+		{name: "default", wantRows: []int64{10000, 2000}},
+		{name: "configured", batchSize: "5000", wantRows: []int64{5000, 5000, 2000}},
+		{name: "larger_than_input", batchSize: strconv.Itoa(math.MaxInt), wantRows: []int64{12000}},
+		{name: "zero", batchSize: "0"},
+		{name: "negative", batchSize: "-1"},
+		{name: "invalid", batchSize: "invalid"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			checkArrowBindingsBatchSize(t, testCase.batchSize, testCase.wantRows)
+		})
+	}
+}
+
+func checkArrowBindingsBatchSize(t *testing.T, batchSize string, wantRowsPerBatch []int64) {
+	t.Helper()
 	const insert = "INSERT INTO target (id) USING ARROW"
 	submissions := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -40,15 +64,31 @@ func TestArrowBindingsSubmitSingleStream(t *testing.T) {
 	defer server.Close()
 
 	enabled, attempts := "true", "1"
+	params := map[string]*string{"separate_params": &enabled, "sdk.query.max.retries": &attempts}
+	if batchSize != "" {
+		params["arrow_batch_size"] = &batchSize
+	}
 	db := sql.OpenDB(NewConnector(ClickzettaDriver{}, Config{
 		Service: server.URL,
 		Token:   "unused-by-test-server",
-		Params:  map[string]*string{"separate_params": &enabled, "sdk.query.max.retries": &attempts},
+		Params:  params,
 	}))
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := db.ExecContext(ctx, insert, makeArrowBindingRows(12000)); err != nil {
+	_, err := db.ExecContext(ctx, insert, makeArrowBindingRows(12000))
+	if wantRowsPerBatch == nil {
+		if err == nil || !strings.Contains(err.Error(), "invalid arrow_batch_size") {
+			t.Fatalf("exec error = %v, want invalid arrow_batch_size", err)
+		}
+		select {
+		case <-submissions:
+			t.Fatal("submitted an INSERT with an invalid batch size")
+		default:
+		}
+		return
+	}
+	if err != nil {
 		t.Fatalf("exec Arrow insert: %v", err)
 	}
 
@@ -73,17 +113,17 @@ func TestArrowBindingsSubmitSingleStream(t *testing.T) {
 		t.Fatalf("submitted SQL = %q, want %q", query, insert+"\n;")
 	}
 	inputs := job.JobDesc.SQLJob.BinaryValues.Inputs
-	if len(inputs) != 1 {
-		t.Fatalf("got %d Arrow inputs, want 1", len(inputs))
+	if len(inputs) != len(wantRowsPerBatch) {
+		t.Fatalf("got %d Arrow inputs, want %d", len(inputs), len(wantRowsPerBatch))
 	}
-	payload := bytes.NewReader(inputs[0])
-	reader, err := ipc.NewReader(payload)
-	if err != nil {
-		t.Fatalf("open Arrow stream: %v", err)
-	}
-	defer reader.Release()
 	wantValue := int64(0)
-	for batchIndex, wantRows := range []int64{5000, 5000, 2000} {
+	for batchIndex, wantRows := range wantRowsPerBatch {
+		payload := bytes.NewReader(inputs[batchIndex])
+		reader, err := ipc.NewReader(payload)
+		if err != nil {
+			t.Fatalf("open Arrow stream %d: %v", batchIndex, err)
+		}
+		defer reader.Release()
 		if !reader.Next() {
 			t.Fatalf("missing batch %d: %v", batchIndex, reader.Err())
 		}
@@ -101,19 +141,20 @@ func TestArrowBindingsSubmitSingleStream(t *testing.T) {
 			}
 			wantValue++
 		}
-	}
-	if reader.Next() || reader.Err() != nil || payload.Len() != 0 {
-		t.Fatalf("expected end of the single stream, trailing bytes = %d, error = %v", payload.Len(), reader.Err())
+		if reader.Next() || reader.Err() != nil || payload.Len() != 0 {
+			t.Fatalf("expected one batch per input, trailing bytes = %d, error = %v", payload.Len(), reader.Err())
+		}
 	}
 }
 
-func TestArrowBindingsSingleStreamIntegration(t *testing.T) {
+func TestArrowBindingsBatchSizeIntegration(t *testing.T) {
 	cfg, err := ParseDSN(getTestDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	enabled := "true"
+	enabled, batchSize := "true", "5000"
 	cfg.Params["separate_params"] = &enabled
+	cfg.Params["arrow_batch_size"] = &batchSize
 	db := sql.OpenDB(NewConnector(ClickzettaDriver{}, *cfg))
 	t.Cleanup(func() { db.Close() })
 
