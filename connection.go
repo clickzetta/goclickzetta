@@ -72,7 +72,13 @@ type ClickzettaConn struct {
 	ctx      context.Context
 	cfg      *Config
 	internal InternalClient
+
+	tokenMu      sync.Mutex
+	tokenAt      time.Time
+	tokenRefresh time.Duration
 }
+
+const defaultTokenRefresh = time.Hour
 
 const traceTimingFlag = "trace_timing"
 
@@ -569,7 +575,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	headers := make(map[string]string)
 	headers["Content-Type"] = "application/json"
 	headers["instanceName"] = conn.cfg.Instance
-	headers["X-ClickZetta-Token"] = conn.cfg.Token
+	headers["X-ClickZetta-Token"] = conn.token(ctx)
 
 	// submit job with retry logic (aligned with Java CZStatement.submitJob)
 	maxRetries := conn.getMaxRetries()
@@ -1227,7 +1233,7 @@ func (conn *ClickzettaConn) CreateBulkloadStream(option BulkloadOptions) (*Bulkl
 	userIdent.Workspace = conn.cfg.Workspace
 	userIdent.UserName = conn.cfg.UserName
 	account.UserIdent = &userIdent
-	account.Token = conn.cfg.Token
+	account.Token = conn.token(conn.ctx)
 	createBulkloadStreamReq.Account = &account
 	tableIdentifier := ingestion.TableIdentifier{}
 	tableIdentifier.SchemaName = conn.cfg.Schema
@@ -1248,7 +1254,7 @@ func (conn *ClickzettaConn) CreateBulkloadStream(option BulkloadOptions) (*Bulkl
 	if option.RecordKeys != nil {
 		createBulkloadStreamReq.RecordKeys = option.RecordKeys
 	}
-	gateWayRes, err := conn.GateWayCall(&createBulkloadStreamReq, ingestion.MethodEnum_CREATE_BULK_LOAD_STREAM_V2)
+	gateWayRes, err := conn.gatewayCall(&createBulkloadStreamReq, ingestion.MethodEnum_CREATE_BULK_LOAD_STREAM_V2, account.Token)
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("create bulkload stream error: %v", err)
 		return nil, err
@@ -1306,7 +1312,7 @@ func (conn *ClickzettaConn) CommitBulkloadStream(streamId string, commitMode Bul
 	userIdent.Workspace = conn.cfg.Workspace
 	userIdent.UserName = conn.cfg.UserName
 	account.UserIdent = &userIdent
-	account.Token = conn.cfg.Token
+	account.Token = conn.token(conn.ctx)
 	commitBulkloadReq.Account = &account
 	tableIdentifier := ingestion.TableIdentifier{}
 	tableIdentifier.SchemaName = conn.cfg.Schema
@@ -1323,7 +1329,7 @@ func (conn *ClickzettaConn) CommitBulkloadStream(streamId string, commitMode Bul
 		commitBulkloadReq.CommitMode = ingestion.CommitBulkLoadStreamRequest_ABORT_STREAM
 	}
 
-	gateWayRes, err := conn.GateWayCall(&commitBulkloadReq, ingestion.MethodEnum_COMMIT_BULK_LOAD_STREAM_V2)
+	gateWayRes, err := conn.gatewayCall(&commitBulkloadReq, ingestion.MethodEnum_COMMIT_BULK_LOAD_STREAM_V2, account.Token)
 
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("commit bulkload stream error: %v", err)
@@ -1359,7 +1365,7 @@ func (conn *ClickzettaConn) GetBulkloadStream(streamId string, option BulkloadOp
 	userIdent.Workspace = conn.cfg.Workspace
 	userIdent.UserName = conn.cfg.UserName
 	account.UserIdent = &userIdent
-	account.Token = conn.cfg.Token
+	account.Token = conn.token(conn.ctx)
 	getBulkloadStreamReq.Account = &account
 	tableIdentifier := ingestion.TableIdentifier{}
 	tableIdentifier.SchemaName = conn.cfg.Schema
@@ -1369,7 +1375,7 @@ func (conn *ClickzettaConn) GetBulkloadStream(streamId string, option BulkloadOp
 	getBulkloadStreamReq.Identifier = &tableIdentifier
 	getBulkloadStreamReq.StreamId = streamId
 	getBulkloadStreamReq.NeedTableMeta = true
-	jsonRes, err := conn.GateWayCall(&getBulkloadStreamReq, ingestion.MethodEnum_GET_BULK_LOAD_STREAM_V2)
+	jsonRes, err := conn.gatewayCall(&getBulkloadStreamReq, ingestion.MethodEnum_GET_BULK_LOAD_STREAM_V2, account.Token)
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("get bulkload stream error: %v", err)
 		return nil, err
@@ -1405,7 +1411,7 @@ func (conn *ClickzettaConn) GetDistributeBulkloadStream(streamId string, option 
 	userIdent.Workspace = conn.cfg.Workspace
 	userIdent.UserName = conn.cfg.UserName
 	account.UserIdent = &userIdent
-	account.Token = conn.cfg.Token
+	account.Token = conn.token(conn.ctx)
 	getBulkloadStreamReq.Account = &account
 	tableIdentifier := ingestion.TableIdentifier{}
 	tableIdentifier.SchemaName = conn.cfg.Schema
@@ -1415,7 +1421,7 @@ func (conn *ClickzettaConn) GetDistributeBulkloadStream(streamId string, option 
 	getBulkloadStreamReq.Identifier = &tableIdentifier
 	getBulkloadStreamReq.StreamId = streamId
 	getBulkloadStreamReq.NeedTableMeta = true
-	jsonRes, err := conn.GateWayCall(&getBulkloadStreamReq, ingestion.MethodEnum_GET_BULK_LOAD_STREAM_V2)
+	jsonRes, err := conn.gatewayCall(&getBulkloadStreamReq, ingestion.MethodEnum_GET_BULK_LOAD_STREAM_V2, account.Token)
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("get bulkload stream error: %v", err)
 		return nil, err
@@ -1470,7 +1476,7 @@ func (conn *ClickzettaConn) OpenBulkloadStreamWriter(streamId string, option Bul
 	userIdent.Workspace = conn.cfg.Workspace
 	userIdent.UserName = conn.cfg.UserName
 	account.UserIdent = &userIdent
-	account.Token = conn.cfg.Token
+	account.Token = conn.token(conn.ctx)
 	openBulkloadStreamWriterReq.Account = &account
 	tableIdentifier := ingestion.TableIdentifier{}
 	tableIdentifier.SchemaName = conn.cfg.Schema
@@ -1480,7 +1486,7 @@ func (conn *ClickzettaConn) OpenBulkloadStreamWriter(streamId string, option Bul
 	openBulkloadStreamWriterReq.Identifier = &tableIdentifier
 	openBulkloadStreamWriterReq.StreamId = streamId
 	openBulkloadStreamWriterReq.PartitionId = partitionId
-	jsonRes, err := conn.GateWayCall(&openBulkloadStreamWriterReq, ingestion.MethodEnum_OPEN_BULK_LOAD_STREAM_WRITER_V2)
+	jsonRes, err := conn.gatewayCall(&openBulkloadStreamWriterReq, ingestion.MethodEnum_OPEN_BULK_LOAD_STREAM_WRITER_V2, account.Token)
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("open bulkload stream writer error: %v", err)
 		return nil, err
@@ -1515,7 +1521,7 @@ func (conn *ClickzettaConn) FinishBulkloadStreamWriter(streamId string, option B
 	userIdent.Workspace = conn.cfg.Workspace
 	userIdent.UserName = conn.cfg.UserName
 	account.UserIdent = &userIdent
-	account.Token = conn.cfg.Token
+	account.Token = conn.token(conn.ctx)
 	finishBulkloadStreamReq.Account = &account
 	tableIdentifier := ingestion.TableIdentifier{}
 	tableIdentifier.SchemaName = conn.cfg.Schema
@@ -1527,7 +1533,7 @@ func (conn *ClickzettaConn) FinishBulkloadStreamWriter(streamId string, option B
 	finishBulkloadStreamReq.PartitionId = partitionId
 	finishBulkloadStreamReq.WrittenFiles = writtenFileList
 	finishBulkloadStreamReq.WrittenLengths = writtenLengths
-	jsonRes, err := conn.GateWayCall(&finishBulkloadStreamReq, ingestion.MethodEnum_FINISH_BULK_LOAD_STREAM_WRITER_V2)
+	jsonRes, err := conn.gatewayCall(&finishBulkloadStreamReq, ingestion.MethodEnum_FINISH_BULK_LOAD_STREAM_WRITER_V2, account.Token)
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("finish bulkload stream writer error: %v", err)
 		return nil, err
@@ -1553,6 +1559,10 @@ func (conn *ClickzettaConn) FinishBulkloadStreamWriter(streamId string, option B
 var gatewayUnmarshaler = jsonpb.Unmarshaler{AllowUnknownFields: true}
 
 func (conn *ClickzettaConn) GateWayCall(message proto.Message, method ingestion.MethodEnum) (*fastjson.Value, error) {
+	return conn.gatewayCall(message, method, conn.token(conn.ctx))
+}
+
+func (conn *ClickzettaConn) gatewayCall(message proto.Message, method ingestion.MethodEnum, token string) (*fastjson.Value, error) {
 	getwayReq := ingestion.GatewayRequest{}
 	getwayReq.MethodEnumValue = int32(method)
 	marshaler := jsonpb.Marshaler{OrigName: true}
@@ -1570,7 +1580,7 @@ func (conn *ClickzettaConn) GateWayCall(message proto.Message, method ingestion.
 	headers := make(map[string]string)
 	headers["Content-Type"] = "application/json"
 	headers["instanceName"] = conn.cfg.Instance
-	headers["X-ClickZetta-Token"] = conn.cfg.Token
+	headers["X-ClickZetta-Token"] = token
 	jsonResponse, _, err := GetHttpResponseMsgToJson(headers, string(GETWAYPATH), conn, []byte(getwayReqMes))
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("gateway call error: %v", err)
@@ -1612,11 +1622,22 @@ func connect(dsn string) (*ClickzettaConn, error) {
 }
 
 func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, error) {
+	refresh := defaultTokenRefresh
+	if value := config.Params["token_expire_time_ms"]; value != nil {
+		const maxRefreshMillis = (1<<63 - 1) / time.Millisecond
+		millis, err := strconv.ParseInt(*value, 10, 64)
+		if err != nil || millis <= 0 || millis > int64(maxRefreshMillis) {
+			return nil, errors.New("invalid token_expire_time_ms: want a positive duration in milliseconds")
+		}
+		refresh = time.Duration(millis) * time.Millisecond
+	}
+
 	// Connector.Connect's ctx only bounds connection setup; detach conn.ctx from
 	// it so canceling or expiring the opening request cannot poison pooled reuse.
 	conn := &ClickzettaConn{
-		ctx: context.Background(),
-		cfg: &config,
+		ctx:          context.Background(),
+		cfg:          &config,
+		tokenRefresh: refresh,
 	}
 
 	transport := newHTTPTransport()
@@ -1627,6 +1648,32 @@ func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, e
 	cli.client = &http.Client{Transport: transport}
 	conn.internal = cli
 
+	token, err := conn.login(ctx)
+	if err != nil {
+		_ = cli.Close()
+		return nil, err
+	}
+	conn.cfg.Token = token
+	conn.tokenAt = time.Now()
+	return conn, nil
+}
+
+func (conn *ClickzettaConn) token(ctx context.Context) string {
+	conn.tokenMu.Lock()
+	defer conn.tokenMu.Unlock()
+	if conn.tokenRefresh > 0 && time.Since(conn.tokenAt) >= conn.tokenRefresh {
+		conn.tokenAt = time.Now()
+		if token, err := conn.login(ctx); err != nil {
+			logger.WithContext(ctx).Errorf("failed to refresh token, keeping the current one: %v", err)
+		} else {
+			conn.cfg.Token = token
+		}
+	}
+	return conn.cfg.Token
+}
+
+func (conn *ClickzettaConn) login(ctx context.Context) (string, error) {
+	config := conn.cfg
 	loginPrarams := make(map[string]string)
 	loginPrarams["username"] = config.UserName
 	loginPrarams["password"] = config.Password
@@ -1636,7 +1683,7 @@ func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, e
 	jsonValue, err := json.Marshal(loginPrarams)
 	if err != nil {
 		logger.WithContext(ctx).Errorf("json format login parmams error: %v", err)
-		return nil, err
+		return "", err
 	}
 	headers := make(map[string]string)
 	headers["Content-Type"] = "application/json"
@@ -1644,28 +1691,24 @@ func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, e
 	res, err := conn.internal.Post(ctx, url, headers, jsonValue, 0)
 	if err != nil {
 		logger.WithContext(ctx).Errorf("login error: %v", err)
-		return nil, err
+		return "", err
 	}
 
 	defer res.Body.Close()
 	stream, err := io.ReadAll(res.Body)
 	if err != nil {
 		logger.WithContext(ctx).Errorf("read login response error: %v", err)
-		return nil, err
+		return "", err
 	}
 	body, err := fastjson.ParseBytes(stream)
 	if err != nil {
 		logger.WithContext(ctx).Errorf("parse login response to json error: %v", err)
-		return nil, err
+		return "", err
 	}
-	if body.Exists("data") && body.Get("data").Exists("token") {
-		conn.cfg.Token = strings.ReplaceAll(body.Get("data").Get("token").String(), "\"", "")
-	} else {
-		err = errors.New("login failed: " + formatLoginFailure(body))
-		logger.WithContext(ctx).Errorf("login error: %v, response_bytes: %d", err, len(stream))
-		return nil, err
+	if token := body.GetStringBytes("data", "token"); len(token) > 0 {
+		return string(token), nil
 	}
-
-	return conn, nil
-
+	err = errors.New("login failed: " + formatLoginFailure(body))
+	logger.WithContext(ctx).Errorf("login error: %v, response_bytes: %d", err, len(stream))
+	return "", err
 }

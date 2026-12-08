@@ -150,6 +150,7 @@ Additional parameters can be appended to the DSN as query string key-value pairs
 
 * **separate_params**: When set to `true`, INSERT statements will send parameter bindings as Arrow IPC binary data instead of interpolating them into the SQL string. This is recommended for bulk INSERT operations as it avoids SQL injection risks and improves performance. Default value is `false`.
 * **arrow_batch_size**: Maximum rows per Arrow record batch for batch INSERTs that use `separate_params`. Each batch is sent as its own IPC stream in `binaryValues.inputs` within the same SQL job. Accepts a positive integer. Defaults to `10000`.
+* **token_expire_time_ms**: Interval after which the next SQL submission or BulkLoad gateway request renews the login token using the connection's credentials. Defaults to `3600000` milliseconds (1 hour). This controls when the SDK refreshes the token.
 
 Example DSN with `separate_params`:
 ```
