@@ -210,10 +210,12 @@ The driver caches column properties by fully qualified table and connection pool
 
 Marked string or string-list columns start with dictionary encoding and fixed 16-bit indices. The driver checks the uncompressed byte cost as the dictionary grows. If a column stops fitting, the driver rebuilds only that column as plain and adjusts the schema before serializing. A batch with no fallbacks reuses the planned schema. Each IPC stream is ZSTD-compressed once, so the estimate does not guarantee fewer wire bytes.
 
-If the Arrow INSERT includes columns marked `maybe_low_cardinality`, the submitted SQL starts with a comment reporting the dictionary results:
+If the Arrow INSERT includes columns marked `maybe_low_cardinality`, the submitted SQL includes a comment reporting the dictionary results before the final semicolon:
 
 ```sql
+INSERT INTO my_table (status) USING ARROW
 -- Arrow IPC: dictionary_columns=1; chunks=2; maybe_low_cardinality_plain=["status":1/2]
+;
 ```
 
 Here one column used a dictionary in at least one chunk, and the marked `status` column used plain encoding in one of the two chunks. Unmarked columns are not listed. If the insert has no marked columns, the comment is omitted.
