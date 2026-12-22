@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -78,9 +79,10 @@ func (e driverTimeoutError) Timeout() bool   { return true }
 func (e driverTimeoutError) Temporary() bool { return true }
 
 type ClickzettaConn struct {
-	ctx      context.Context
-	cfg      *Config
-	internal InternalClient
+	ctx           context.Context
+	cfg           *Config
+	internal      InternalClient
+	arrowMetadata *arrowColumnMetadataCache
 
 	// jobMu 保护 currentJobId 和 jobCancelled，Cancel 通常来自其它 goroutine
 	jobMu        sync.Mutex
@@ -433,6 +435,10 @@ func (conn *ClickzettaConn) stringEscapeMode(flags DriverFlags) (sqlEscapeMode, 
 }
 
 func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bindings []driver.NamedValue) (*execResponse, error) {
+	return conn.execStatement(ctx, query, bindings, true)
+}
+
+func (conn *ClickzettaConn) execStatement(ctx context.Context, query string, bindings []driver.NamedValue, trackJob bool) (*execResponse, error) {
 	flags := GetDriverFlags(ctx)
 
 	// The request is JSON-encoded, and encoding/json replaces invalid UTF-8
@@ -451,8 +457,10 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		Workspace:  workspace,
 		InstanceId: 0,
 	}
-	conn.setCurrentJob(id)
-	defer conn.clearCurrentJob()
+	if trackJob {
+		conn.setCurrentJob(id)
+		defer conn.clearCurrentJob()
+	}
 
 	logger.WithContext(ctx).Debugf("execInternal: query_length=%d with jobid: %v", len(query), id.ID)
 	trace := conn.newTimingTrace(ctx, nil)
@@ -545,6 +553,22 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		submitHold = sdkJobTimeout
 	}
 
+	schema := conn.cfg.Schema
+	if v, ok := flags["schema"]; ok && v != "" {
+		schema = v
+	}
+	catalog := workspace
+	if v, ok := conn.cfg.Params["catalog"]; ok && v != nil {
+		catalog = *v
+	}
+	if v, ok := flags["catalog"]; ok && v != "" {
+		catalog = v
+	}
+	virtualCluster := conn.cfg.VirtualCluster
+	if v, ok := flags["virtualCluster"]; ok && v != "" {
+		virtualCluster = v
+	}
+
 	isSeparate := false
 	if conn.cfg.Params != nil {
 		if value, ok := conn.cfg.Params["separate_params"]; ok && value != nil {
@@ -577,13 +601,28 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 				return nil, fmt.Errorf("invalid arrow_batch_size: want a positive integer")
 			}
 		}
-		dictionary := conn.cfg.Params["arrow_dictionary"]
-		enableDictionary := dictionary != nil && parseConfigBool(*dictionary)
-		arrowBinary, err = convertBindingsToArrowBinary(bindings, batchSize, enableDictionary)
+		var dictionaryHints arrowDictionaryHints
+		if len(settings) == 0 {
+			// Prefix hints can change how a statement is interpreted. Resolve
+			// eligibility only when we can describe the same target safely.
+			key := arrowMetadataKey{
+				workspace:      workspace,
+				virtualCluster: virtualCluster,
+				path:           [3]string{catalog, schema, ""},
+			}
+			rows := bindings[0].Value.([][]interface{})
+			dictionaryHints = conn.arrowDictionaryColumns(ctx, query, key, len(rows[0]))
+			if err := ctx.Err(); err != nil {
+				return finalResponse, err
+			}
+		}
+		var dictionaryChunks []int
+		arrowBinary, dictionaryChunks, err = convertBindingsToArrowBinary(bindings, batchSize, dictionaryHints.ordinals)
 		if err != nil {
 			logger.WithContext(conn.ctx).Errorf("failed to convert bindings to arrow format: %v", err)
 			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)
 		}
+		query = dictionaryHints.annotateSQL(query, len(arrowBinary), dictionaryChunks)
 	}
 
 	sqlConfig := sqlJobConfig{
@@ -593,22 +632,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		Hint:           hints,
 	}
 
-	schema := conn.cfg.Schema
-	if v, ok := flags["schema"]; ok && v != "" {
-		schema = v
-	}
 	sqls := append(make([]string, 0), query)
-	catalog := workspace
-	if v, ok := conn.cfg.Params["catalog"]; ok && v != nil {
-		catalog = *v
-	}
-	if v, ok := flags["catalog"]; ok && v != "" {
-		catalog = v
-	}
-	virtualCluster := conn.cfg.VirtualCluster
-	if v, ok := flags["virtualCluster"]; ok && v != "" {
-		virtualCluster = v
-	}
 	sqljob := sqlJob{
 		Query: sqls,
 		DefaultNamespace: []string{
@@ -888,6 +912,11 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 	exceptionSleepMs := 50
 
 	for {
+		if err := ctx.Err(); err != nil {
+			finalResponse.Success = false
+			finalResponse.Message = err.Error()
+			return finalResponse, err
+		}
 		// check timeout
 		if conn.checkJobTimeout(timeout, startTime, id, headers) {
 			logger.WithContext(ctx).Errorf("job timeout, jobid: %v", id.ID)
@@ -1712,9 +1741,11 @@ func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, e
 	// Connector.Connect's ctx only bounds connection setup; detach conn.ctx from
 	// it so canceling or expiring the opening request cannot poison pooled reuse
 	// (token refresh, cancelJob, GateWayCall, etc.).
+	config.Params = maps.Clone(config.Params) // SetCatalog only changes this connection.
 	conn := &ClickzettaConn{
-		ctx: context.Background(),
-		cfg: &config,
+		ctx:           context.Background(),
+		cfg:           &config,
+		arrowMetadata: &arrowColumnMetadataCache{},
 	}
 
 	transport := newHTTPTransport()

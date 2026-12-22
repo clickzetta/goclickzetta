@@ -12,6 +12,17 @@ var paramsMutex *sync.Mutex
 // ClickzettaDriver is a context of Go Driver
 type ClickzettaDriver struct{}
 
+var _ driver.DriverContext = ClickzettaDriver{}
+
+// OpenConnector gives each database/sql pool its own column metadata cache.
+func (d ClickzettaDriver) OpenConnector(dsn string) (driver.Connector, error) {
+	cfg, err := ParseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return NewConnector(d, *cfg), nil
+}
+
 // Open creates a new connection.
 func (d ClickzettaDriver) Open(dsn string) (driver.Conn, error) {
 	logger.Info("Open")

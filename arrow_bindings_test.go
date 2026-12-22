@@ -107,12 +107,15 @@ func TestArrowBindingsAdaptiveDictionary(t *testing.T) {
 		rows[i] = arrowDictionaryTestRow(i, value, lastElement)
 	}
 	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
-	adaptive, err := convertBindingsToArrowBinary(bindings, batchSize, true)
+	adaptive, counts, err := convertBindingsToArrowBinary(bindings, batchSize, []int{0, 1, 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(adaptive) != 2 {
 		t.Fatalf("got %d streams, want two independent streams", len(adaptive))
+	}
+	if counts[0] != 1 || counts[1] != 1 || counts[2] != 0 {
+		t.Fatalf("dictionary chunk counts = %v, want [1 1 0]", counts)
 	}
 	checkDictionaryBindingBatch(t, adaptive[0], rows[:batchSize], arrow.DICTIONARY, arrow.DICTIONARY)
 	checkDictionaryBindingBatch(t, adaptive[1], rows[batchSize:], arrow.STRING, arrow.STRING)
@@ -130,11 +133,11 @@ func TestArrowBindingsDictionaryUsesRawCostBeforeCompression(t *testing.T) {
 		rows[i] = arrowDictionaryTestRow(row, value, value)
 	}
 	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
-	plain, err := convertBindingsToArrowBinary(bindings, rowCount, false)
+	plain, _, err := convertBindingsToArrowBinary(bindings, rowCount, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	adaptive, err := convertBindingsToArrowBinary(bindings, rowCount, true)
+	adaptive, _, err := convertBindingsToArrowBinary(bindings, rowCount, []int{0, 1, 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,58 +217,103 @@ func checkDictionaryBindingBatch(t *testing.T, payload []byte, rows [][]interfac
 	}
 }
 
-func TestArrowBindingDictionaryIndexWidth(t *testing.T) {
-	for _, tc := range []struct {
-		ndv  int
-		want arrow.Type
-	}{
-		{128, arrow.INT8},
-		{129, arrow.INT16},
-	} {
-		t.Run(strconv.Itoa(tc.ndv), func(t *testing.T) {
+func TestArrowBindingDictionaryReusesPreferredSchema(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{
+		makeFieldWithID("value", arrow.BinaryTypes.String, true, 1),
+	}, nil)
+	plan := planArrowBindings(schema, []int{0})
+	for _, ndv := range []int{8, 129} {
+		t.Run(strconv.Itoa(ndv), func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			defer mem.AssertSize(t, 0)
-			builder := array.NewStringBuilder(mem)
-			defer builder.Release()
-			for i := 0; i < 2048; i++ {
-				builder.Append(strings.Repeat("value ", 8) + strconv.Itoa(i%tc.ndv))
+			rows := make([][]interface{}, 2048)
+			for i := range rows {
+				rows[i] = []interface{}{strings.Repeat("value ", 8) + strconv.Itoa(i%ndv)}
 			}
-			col := builder.NewArray().(*array.String)
-			defer col.Release()
-			encoded := dictionaryBindingStrings(col, mem)
-			if encoded == nil {
-				t.Fatal("expected dictionary encoding")
+			record := buildArrowBindingRecord(rows, plan, mem)
+			defer record.Release()
+			if record.Schema() != plan.preferred {
+				t.Fatal("fitting dictionary column should keep the preferred schema")
 			}
-			defer encoded.Release()
-			if got := encoded.Indices().DataType().ID(); got != tc.want {
-				t.Fatalf("index type = %v, want %v", got, tc.want)
+			encoded, ok := record.Column(0).(*array.Dictionary)
+			if !ok || encoded.Indices().DataType().ID() != arrow.INT16 || encoded.Dictionary().Len() != ndv {
+				t.Fatal("expected a dictionary with fixed int16 indices")
 			}
 		})
 	}
 }
 
-func TestArrowBindingDictionaryUsesByteCostForSkew(t *testing.T) {
-	const rows = 2048
+func TestArrowBindingDictionaryFallbackChangesOnlyThatField(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
-	builder := array.NewStringBuilder(mem)
-	defer builder.Release()
-	long := strings.Repeat("repeated value ", 64)
-	for i := 0; i < rows; i++ {
-		if i%4 == 0 {
-			builder.Append(long)
-		} else {
-			builder.Append(strconv.Itoa(i))
+	item := makeFieldWithID("item", arrow.BinaryTypes.String, true, 3)
+	schema := arrow.NewSchema([]arrow.Field{
+		makeFieldWithID("scalar", arrow.BinaryTypes.String, true, 1),
+		makeFieldWithID("list", arrow.ListOfField(item), true, 2),
+		makeFieldWithID("unmarked", arrow.BinaryTypes.String, true, 4),
+	}, nil)
+	plan := planArrowBindings(schema, []int{0, 1})
+	rows := make([][]interface{}, 256)
+	long := strings.Repeat("repeated value ", 8)
+	for i := range rows {
+		value := long + strconv.Itoa(i)
+		rows[i] = []interface{}{long, []string{value, value + "/other"}, long}
+	}
+	rows[0][1] = []interface{}{nil, "first"}
+	rows[1][1] = nil
+	rows[2][1] = []string{}
+	record := buildArrowBindingRecord(rows, plan, mem)
+	defer record.Release()
+	if record.Schema() == plan.preferred || record.Schema() == plan.plain {
+		t.Fatal("only the list should fall back, so this chunk needs a mixed schema")
+	}
+	list, ok := record.Column(1).(*array.List)
+	if !ok || list.ListValues().DataType().ID() != arrow.STRING ||
+		record.Column(0).DataType().ID() != arrow.DICTIONARY || record.Column(2).DataType().ID() != arrow.STRING {
+		t.Fatal("unexpected physical columns after fallback")
+	}
+	if id, ok := record.Schema().Field(1).Type.(*arrow.ListType).ElemField().Metadata.GetValue("PARQUET:field_id"); !ok || id != "3" {
+		t.Fatal("lost the list element field metadata on fallback")
+	}
+	if !list.IsNull(1) || list.IsNull(2) || list.ListValues().ValueStr(1) != "first" || !list.ListValues().IsNull(0) {
+		t.Fatal("fallback changed null, empty, or nullable-element lists")
+	}
+	if start, end := list.ValueOffsets(2); start != end {
+		t.Fatal("the empty list gained elements")
+	}
+	for i, row := range rows[3:] {
+		start, end := list.ValueOffsets(i + 3)
+		values := row[1].([]string)
+		if end-start != 2 || list.ListValues().ValueStr(int(start)) != values[0] ||
+			list.ListValues().ValueStr(int(start+1)) != values[1] {
+			t.Fatalf("fallback changed row %d", i+3)
 		}
 	}
-	col := builder.NewArray().(*array.String)
-	defer col.Release()
-	encoded := dictionaryBindingStrings(col, mem)
-	if encoded == nil {
-		t.Fatal("expected dictionary candidate despite most strings being unique")
+}
+
+func TestArrowBindingDictionaryUsesByteCostForSkew(t *testing.T) {
+	const rowCount = 2048
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	schema := arrow.NewSchema([]arrow.Field{
+		makeFieldWithID("value", arrow.BinaryTypes.String, true, 1),
+	}, nil)
+	rows := make([][]interface{}, rowCount)
+	long := strings.Repeat("repeated value ", 64)
+	for i := range rows {
+		if i >= 3*rowCount/4 {
+			rows[i] = []interface{}{long}
+		} else {
+			rows[i] = []interface{}{strconv.Itoa(i)}
+		}
 	}
-	defer encoded.Release()
-	if got, want := encoded.Dictionary().Len(), 3*rows/4+1; got != want {
+	record := buildArrowBindingRecord(rows, planArrowBindings(schema, []int{0}), mem)
+	defer record.Release()
+	encoded, ok := record.Column(0).(*array.Dictionary)
+	if !ok {
+		t.Fatal("expected dictionary encoding despite unique strings in the prefix")
+	}
+	if got, want := encoded.Dictionary().Len(), 3*rowCount/4+1; got != want {
 		t.Fatalf("dictionary length = %d, want %d", got, want)
 	}
 }

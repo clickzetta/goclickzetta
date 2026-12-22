@@ -3,137 +3,208 @@ package goclickzetta
 import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
-// Each binding chunk is a separate stream, so its physical dictionary types
-// can differ from other chunks without changing the logical SQL schema.
-func dictionaryBindingRecord(record arrow.Record, mem memory.Allocator) arrow.Record {
-	var columns []arrow.Array
+const (
+	minDictionaryPositions = 64
+	minRepeatedStringBytes = 1024
+	maxDictionaryEntries   = 1 << 15
+	dictionaryIndexBytes   = 2
+)
+
+type bindingDictionaryField struct {
+	ordinal int
+	list    bool
+}
+
+// Both schemas are immutable and shared by all chunks of one INSERT. A chunk
+// only needs a new schema if it keeps some, but not all, of the hinted fields.
+type arrowBindingPlan struct {
+	plain, preferred *arrow.Schema
+	dictionaries     []bindingDictionaryField
+}
+
+func planArrowBindings(plain *arrow.Schema, hints []int) arrowBindingPlan {
+	plan := arrowBindingPlan{plain: plain, preferred: plain}
 	var fields []arrow.Field
-	for i, column := range record.Columns() {
-		field := record.Schema().Field(i)
-		encoded := dictionaryBindingColumn(column, field, mem)
-		if encoded == nil {
+	for _, i := range hints {
+		field := plain.Field(i)
+		// Keep the index type fixed so that fitting columns can keep the
+		// preferred schema even if cardinality grows past the int8 range.
+		dictType := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int16, ValueType: arrow.BinaryTypes.String}
+		spec := bindingDictionaryField{ordinal: i}
+		switch typ := field.Type.(type) {
+		case *arrow.StringType:
+			field.Type = dictType
+		case *arrow.ListType:
+			elem := typ.ElemField()
+			if elem.Type.ID() != arrow.STRING {
+				continue
+			}
+			spec.list = true
+			elem.Type = dictType
+			field.Type = arrow.ListOfField(elem)
+		default:
 			continue
 		}
-		if columns == nil {
-			columns = append([]arrow.Array(nil), record.Columns()...)
-			fields = append([]arrow.Field(nil), record.Schema().Fields()...)
+		if fields == nil {
+			fields = plain.Fields()
 		}
-		defer encoded.Release()
-		columns[i] = encoded
-		fields[i].Type = encoded.DataType()
+		fields[i] = field
+		plan.dictionaries = append(plan.dictionaries, spec)
 	}
-	if columns == nil {
-		return nil
+	if fields != nil {
+		metadata := plain.Metadata()
+		plan.preferred = arrow.NewSchema(fields, &metadata)
 	}
-	metadata := record.Schema().Metadata()
-	return array.NewRecord(arrow.NewSchema(fields, &metadata), columns, record.NumRows())
+	return plan
 }
 
-func dictionaryBindingColumn(column arrow.Array, field arrow.Field, mem memory.Allocator) arrow.Array {
-	switch col := column.(type) {
-	case *array.String:
-		if encoded := dictionaryBindingStrings(col, mem); encoded != nil {
-			return encoded
-		}
-	case *array.List:
-		values, ok := col.ListValues().(*array.String)
-		if !ok {
-			return nil
-		}
-		encoded := dictionaryBindingStrings(values, mem)
-		if encoded == nil {
-			return nil
-		}
-		defer encoded.Release()
-
-		// Preserve the list's offsets, validity and element field metadata.
-		elem := field.Type.(*arrow.ListType).ElemField()
-		elem.Type = encoded.DataType()
-		data := col.Data()
-		list := array.NewData(arrow.ListOfField(elem), col.Len(), data.Buffers(),
-			[]arrow.ArrayData{encoded.Data()}, col.NullN(), data.Offset())
-		defer list.Release()
-		return array.NewListData(list)
-	}
-	return nil
-}
-
-func dictionaryBindingStrings(col *array.String, mem memory.Allocator) *array.Dictionary {
-	const minValues = 64
-	const minRepeatedBytes = 1024
-	n := col.Len()
-	valueBytes := int64(len(col.ValueBytes()))
-	if n < minValues || col.NullN() == n || valueBytes < minRepeatedBytes {
-		return nil
-	}
-
-	// Validity is unchanged. Compare uncompressed Arrow buffer costs and
-	// require a material reduction before selecting dictionary encoding.
-	plainBytes := valueBytes + 4*(int64(n)+1)
-	maxDictBytes := plainBytes - (plainBytes+3)/4
-	const maxDistinct = 1 << 15 // Bound the probe and use at most int16 IDs.
-	ids := make(map[string]int16)
-	var distinct []string
-	var uniqueBytes int64
-	indexWidth := int64(1)
-	for i := 0; i < n; i++ {
-		if col.IsNull(i) {
+// Measure only the hinted column's uncompressed string bytes and positions.
+// No plain Arrow buffers are built. Knowing the whole chunk's cost lets us
+// stop as soon as even the best possible dictionary would not fit.
+func (f bindingDictionaryField) start(rows [][]interface{}, mem memory.Allocator) *bindingDictionaryTrial {
+	var positions int
+	var valueBytes int64
+	for _, row := range rows {
+		value := row[f.ordinal]
+		if !f.list {
+			positions++
+			if s, ok := value.(string); ok {
+				valueBytes += int64(len(s))
+			} else if value != nil {
+				return nil // Preserve the plain builder's conversions.
+			}
 			continue
 		}
-		value := col.Value(i)
-		if _, ok := ids[value]; !ok {
-			if len(distinct) == maxDistinct {
-				return nil
+		switch values := value.(type) {
+		case nil:
+		case []string:
+			positions += len(values)
+			for _, s := range values {
+				valueBytes += int64(len(s))
 			}
-			ids[value] = int16(len(distinct))
-			distinct = append(distinct, value)
-			uniqueBytes += int64(len(value))
-			if len(distinct) > 1<<7 {
-				indexWidth = 2
+		case []interface{}:
+			positions += len(values)
+			for _, value := range values {
+				if s, ok := value.(string); ok {
+					valueBytes += int64(len(s))
+				} else if value != nil {
+					return nil
+				}
 			}
-			// Use byte cost, not a distinct/row ratio: a few long repeated
-			// strings can dominate even a mostly unique column. This is a
-			// lower bound since the dictionary can only grow.
-			dictBytes := uniqueBytes + 4*(int64(len(distinct))+1) + int64(n)*indexWidth
-			if valueBytes-uniqueBytes < minRepeatedBytes || dictBytes > maxDictBytes {
-				return nil
+		default:
+			return nil
+		}
+	}
+	if positions < minDictionaryPositions || valueBytes < minRepeatedStringBytes {
+		return nil
+	}
+	plainBytes := valueBytes + 4*(int64(positions)+1)
+	trial := &bindingDictionaryTrial{
+		maxUniqueBytes: valueBytes - minRepeatedStringBytes,
+		maxValuesBytes: plainBytes - (plainBytes+3)/4 - int64(positions)*dictionaryIndexBytes,
+		ids:            make(map[string]int16),
+		indices:        array.NewInt16Builder(mem),
+	}
+	trial.indices.Reserve(positions)
+	if f.list {
+		trial.offsets = make([]int32, len(rows)+1)
+		trial.validity = make([]byte, (len(rows)+7)/8)
+	}
+	return trial
+}
+
+type bindingDictionaryTrial struct {
+	maxUniqueBytes, maxValuesBytes int64
+	uniqueBytes                    int64
+	ids                            map[string]int16
+	distinct                       []string
+	indices                        *array.Int16Builder
+	offsets                        []int32
+	validity                       []byte
+	nullLists                      int
+}
+
+func (t *bindingDictionaryTrial) appendString(value string) bool {
+	id, found := t.ids[value]
+	if !found {
+		n := len(t.distinct)
+		uniqueBytes := t.uniqueBytes + int64(len(value))
+		// The dictionary can only grow. List offsets and the validity
+		// bitmap are unchanged, so they do not enter the estimate.
+		if n == maxDictionaryEntries || uniqueBytes > t.maxUniqueBytes ||
+			uniqueBytes+4*(int64(n)+2) > t.maxValuesBytes {
+			return false
+		}
+		id = int16(n)
+		t.ids[value] = id
+		t.distinct = append(t.distinct, value)
+		t.uniqueBytes = uniqueBytes
+	}
+	t.indices.Append(id)
+	return true
+}
+
+func (t *bindingDictionaryTrial) appendRow(row int, value interface{}) bool {
+	if t.offsets == nil {
+		if value == nil {
+			t.indices.AppendNull()
+			return true
+		}
+		return t.appendString(value.(string))
+	}
+
+	t.offsets[row] = int32(t.indices.Len())
+	if value == nil {
+		t.nullLists++
+		return true
+	}
+	bitutil.SetBit(t.validity, row)
+	switch values := value.(type) {
+	case []string:
+		for _, s := range values {
+			if !t.appendString(s) {
+				return false
+			}
+		}
+	case []interface{}:
+		for _, value := range values {
+			if value == nil {
+				t.indices.AppendNull()
+			} else if !t.appendString(value.(string)) {
+				return false
 			}
 		}
 	}
+	return true
+}
 
+func (t *bindingDictionaryTrial) finish(typ arrow.DataType, rows int, mem memory.Allocator) arrow.Array {
 	values := array.NewStringBuilder(mem)
-	defer values.Release()
-	values.AppendValues(distinct, nil)
+	values.ReserveData(int(t.uniqueBytes))
+	values.AppendValues(t.distinct, nil)
 	dict := values.NewArray()
+	values.Release()
 	defer dict.Release()
-
-	var indices array.Builder
-	var appendIndex func(int16)
-	if indexWidth == 1 {
-		builder := array.NewInt8Builder(mem)
-		indices = builder
-		appendIndex = func(id int16) { builder.Append(int8(id)) }
-	} else {
-		builder := array.NewInt16Builder(mem)
-		indices = builder
-		appendIndex = builder.Append
-	}
+	indices := t.indices.NewArray()
 	defer indices.Release()
-	indices.Reserve(n)
-	for i := 0; i < n; i++ {
-		if col.IsNull(i) {
-			indices.AppendNull()
-		} else {
-			appendIndex(ids[col.Value(i)])
-		}
+
+	if t.offsets == nil {
+		return array.NewDictionaryArray(typ, indices, dict)
 	}
-	index := indices.NewArray()
-	defer index.Release()
-	return array.NewDictionaryArray(&arrow.DictionaryType{
-		IndexType: index.DataType(),
-		ValueType: dict.DataType(),
-	}, index, dict)
+	dictionary := array.NewDictionaryArray(typ.(*arrow.ListType).Elem(), indices, dict)
+	defer dictionary.Release()
+	t.offsets[rows] = int32(indices.Len())
+	var validity *memory.Buffer
+	if t.nullLists != 0 {
+		validity = memory.NewBufferBytes(t.validity)
+	}
+	offsets := memory.NewBufferBytes(arrow.Int32Traits.CastToBytes(t.offsets))
+	data := array.NewData(typ, rows, []*memory.Buffer{validity, offsets},
+		[]arrow.ArrayData{dictionary.Data()}, t.nullLists, 0)
+	defer data.Release()
+	return array.NewListData(data)
 }

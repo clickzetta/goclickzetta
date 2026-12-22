@@ -171,7 +171,6 @@ Additional parameters can be appended to the DSN as query string key-value pairs
 
 * **separate_params**: When set to `true`, INSERT statements will send parameter bindings as Arrow IPC binary data instead of interpolating them into the SQL string. This is recommended for bulk INSERT operations as it avoids SQL injection risks and improves performance. Default value is `false`.
 * **arrow_batch_size**: Maximum rows per Arrow record batch for batch INSERTs that use `separate_params`. Each batch is sent as its own IPC stream in `binaryValues.inputs` within the same SQL job. Accepts a positive integer. Defaults to `10000`.
-* **arrow_dictionary**: Set to `true` to choose dictionary encoding for repetitive strings and string-list elements based on estimated uncompressed Arrow buffer sizes. Each batch is serialized and ZSTD-compressed once. The resulting IPC stream is not guaranteed to be smaller than plain encoding. Defaults to `false`; enable only with a server that accepts the resulting Arrow dictionary types.
 
 Example DSN with `separate_params`:
 ```
@@ -198,6 +197,28 @@ The `r`/`R` prefix is recognised while scanning. A raw string processes no escap
   * through `WithDriverFlags(ctx, goclickzetta.DriverFlags{"query_tag": "nightly_etl"})`.
 
   When several are present, `WithDriverFlags` wins over the statement prefix, which wins over the DSN. An empty value counts as not set and leaves the lower-priority source in place. A `SET query_tag=...` statement executed on its own is sent to the server as ordinary SQL; the driver does not remember it on the connection, because `database/sql` may run the next statement on a different connection.
+
+### Arrow dictionary encoding
+
+For Arrow INSERTs with an explicit target column list (including GORM batch creates), mark the columns to consider:
+
+```sql
+ALTER TABLE my_table CHANGE COLUMN my_column SET PROPERTIES ('maybe_low_cardinality'='true');
+```
+
+The driver caches column properties by fully qualified table and connection pool for five minutes, including tables without any marked columns. Concurrent cache misses for the same table share one `DESC EXTENDED` lookup. If the lookup fails, inserts use plain IPC and retry the lookup after 30 seconds. SQL forms where the driver cannot determine the target or column order also use plain IPC.
+
+Marked string or string-list columns start with dictionary encoding and fixed 16-bit indices. The driver checks the uncompressed byte cost as the dictionary grows. If a column stops fitting, the driver rebuilds only that column as plain and adjusts the schema before serializing. A batch with no fallbacks reuses the planned schema. Each IPC stream is ZSTD-compressed once, so the estimate does not guarantee fewer wire bytes.
+
+If the Arrow INSERT includes columns marked `maybe_low_cardinality`, the submitted SQL starts with a comment reporting the dictionary results:
+
+```sql
+-- Arrow IPC: dictionary_columns=1; chunks=2; maybe_low_cardinality_plain=["status":1/2]
+```
+
+Here one column used a dictionary in at least one chunk, and the marked `status` column used plain encoding in one of the two chunks. Unmarked columns are not listed. If the insert has no marked columns, the comment is omitted.
+
+Set the property to `false` to disable it for a column; existing cache entries can take up to five minutes to expire. Only mark columns when the server accepts Arrow IPC dictionary types. The old `arrow_dictionary` DSN parameter has no effect.
 
 ### String Bindings
 
