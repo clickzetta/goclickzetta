@@ -95,47 +95,39 @@ func checkArrowBindingBatch(t *testing.T, payload []byte, offset, wantRows int64
 
 func TestArrowBindingsAdaptiveDictionary(t *testing.T) {
 	const batchSize = 2048
+	prefix := strings.Repeat("parameter data ", 16)
 	rows := make([][]interface{}, 2*batchSize)
 	for i := range rows {
-		value := strings.Repeat("parameter data ", 16) + strconv.Itoa(i)
+		value := prefix + strconv.Itoa(i)
+		lastElement := value + "/other"
 		if i < batchSize {
-			value = strings.Repeat("parameter data ", 16) + strconv.Itoa(i%8)
+			value = prefix + strconv.Itoa(i%8)
+			lastElement = value
 		}
-		var str, list interface{} = value, []interface{}{value, nil, value}
-		if i%17 == 1 {
-			str = nil
-		}
-		if i%19 == 1 {
-			list = nil
-		}
-		rows[i] = []interface{}{str, list, strconv.Itoa(i)}
+		rows[i] = arrowDictionaryTestRow(i, value, lastElement)
 	}
 	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
-	plain, err := convertBindingsToArrowBinary(bindings, batchSize, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	adaptive, err := convertBindingsToArrowBinary(bindings, batchSize, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plain) != 2 || len(adaptive) != 2 {
-		t.Fatalf("want two independent streams; got %d plain and %d adaptive", len(plain), len(adaptive))
+	if len(adaptive) != 2 {
+		t.Fatalf("got %d streams, want two independent streams", len(adaptive))
 	}
-	if !bytes.Equal(adaptive[1], plain[1]) {
-		t.Fatal("expected plain IPC for high cardinality")
-	}
-	for i, payload := range adaptive {
-		checkDictionaryBindingBatch(t, payload, rows[i*batchSize:(i+1)*batchSize], i == 0)
-	}
+	checkDictionaryBindingBatch(t, adaptive[0], rows[:batchSize], arrow.DICTIONARY, arrow.DICTIONARY)
+	checkDictionaryBindingBatch(t, adaptive[1], rows[batchSize:], arrow.STRING, arrow.STRING)
 }
 
 func TestArrowBindingsDictionaryUsesRawCostBeforeCompression(t *testing.T) {
-	const rowCount = 64
-	value := strings.Repeat("x", 32)
+	const rowCount = 2048
+	prefix := strings.Repeat("parameter data ", 16)
 	rows := make([][]interface{}, rowCount)
 	for i := range rows {
-		rows[i] = []interface{}{value}
+		row := rowCount + i
+		value := prefix + strconv.Itoa(row)
+		// Only the list repeats each distinct value. Plain ZSTD can compress
+		// those neighboring repeats cheaply even without a dictionary.
+		rows[i] = arrowDictionaryTestRow(row, value, value)
 	}
 	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
 	plain, err := convertBindingsToArrowBinary(bindings, rowCount, false)
@@ -146,22 +138,27 @@ func TestArrowBindingsDictionaryUsesRawCostBeforeCompression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := ipc.NewReader(bytes.NewReader(adaptive[0]))
-	if err != nil {
-		t.Fatal(err)
+	if len(plain) != 1 || len(adaptive) != 1 {
+		t.Fatalf("want one stream per encoding; got %d plain and %d adaptive", len(plain), len(adaptive))
 	}
-	defer reader.Release()
-	if !reader.Next() || reader.Record().Column(0).DataType().ID() != arrow.DICTIONARY {
-		t.Fatalf("expected the raw-cost decision to select a dictionary: %v", reader.Err())
-	}
-	// Plain ZSTD compresses this fixture well enough that the extra dictionary
-	// IPC message costs more, even though the uncompressed buffers are smaller.
+	checkDictionaryBindingBatch(t, adaptive[0], rows, arrow.STRING, arrow.DICTIONARY)
 	if len(adaptive[0]) <= len(plain[0]) {
 		t.Fatalf("expected the fixture's dictionary IPC (%d bytes) to exceed plain IPC (%d bytes)", len(adaptive[0]), len(plain[0]))
 	}
 }
 
-func checkDictionaryBindingBatch(t *testing.T, payload []byte, rows [][]interface{}, encoded bool) {
+func arrowDictionaryTestRow(i int, value, lastElement string) []interface{} {
+	var str, list interface{} = value, []interface{}{value, nil, lastElement}
+	if i%17 == 1 {
+		str = nil
+	}
+	if i%19 == 1 {
+		list = nil
+	}
+	return []interface{}{str, list, strconv.Itoa(i)}
+}
+
+func checkDictionaryBindingBatch(t *testing.T, payload []byte, rows [][]interface{}, scalarType, listElementType arrow.Type) {
 	t.Helper()
 	reader, err := ipc.NewReader(bytes.NewReader(payload))
 	if err != nil {
@@ -176,10 +173,11 @@ func checkDictionaryBindingBatch(t *testing.T, payload []byte, rows [][]interfac
 	if !ok || record.NumRows() != int64(len(rows)) {
 		t.Fatal("expected the original list column and row count")
 	}
-	for _, col := range []arrow.Array{record.Column(0), list.ListValues()} {
-		if (col.DataType().ID() == arrow.DICTIONARY) != encoded {
-			t.Fatalf("unexpected encoding: %s", col.DataType())
-		}
+	if got := record.Column(0).DataType().ID(); got != scalarType {
+		t.Fatalf("scalar type = %v, want %v", got, scalarType)
+	}
+	if got := list.ListValues().DataType().ID(); got != listElementType {
+		t.Fatalf("list element type = %v, want %v", got, listElementType)
 	}
 	if record.Column(2).DataType().ID() != arrow.STRING {
 		t.Fatal("unique strings must remain plain")
