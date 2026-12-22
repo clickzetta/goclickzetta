@@ -3,7 +3,6 @@ package goclickzetta
 import (
 	"bytes"
 	"database/sql"
-	"database/sql/driver"
 	"fmt"
 	"reflect"
 	"runtime"
@@ -17,40 +16,23 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
-// convertBindingsToArrowBinary returns one IPC stream per chunk and the number
-// of streams using a dictionary for each ordinal in dictionaryColumns.
-func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, dictionaryColumns []int) ([][]byte, []int, error) {
-	if len(bindings) == 0 {
-		return nil, nil, nil
-	}
-
-	mem := memory.DefaultAllocator
-
-	// bindings[0].Value should be [][]interface{} type, containing all rows data
-	rows, ok := bindings[0].Value.([][]interface{})
-	if !ok {
-		return nil, nil, fmt.Errorf("bindings[0].Value is not [][]interface{}")
-	}
-
-	if len(rows) == 0 {
-		return nil, nil, nil
-	}
-
+// inferArrowBindingSchema validates the batch and infers one logical schema
+// for the metadata lookup and all IPC chunks. The caller provides a nonempty batch.
+func inferArrowBindingSchema(rows [][]interface{}) (*arrow.Schema, error) {
 	// parse first row to determine number of columns
 	firstRow := rows[0]
 	if len(firstRow) == 0 {
-		return nil, nil, fmt.Errorf("first row has no columns")
+		return nil, fmt.Errorf("first row has no columns")
 	}
 
 	numCols := len(firstRow)
-	totalRows := len(rows)
 
 	// Infer the logical types once so all chunks agree, even if they use
 	// different physical encodings.
 	columnSamples := make([]interface{}, numCols)
 	for rowIdx, row := range rows {
 		if len(row) != numCols {
-			return nil, nil, fmt.Errorf("row %d has %d columns, expected %d", rowIdx, len(row), numCols)
+			return nil, fmt.Errorf("row %d has %d columns, expected %d", rowIdx, len(row), numCols)
 		}
 		for colIdx, value := range row {
 			if columnSamples[colIdx] == nil && value != nil {
@@ -64,12 +46,19 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, d
 	fieldIDGen := &fieldIDGenerator{nextID: 1}
 	for i, sample := range columnSamples {
 		// Use a temporary builder just to get the Field type
-		field, builder := getArrowTypeAndBuilder(mem, sample, fmt.Sprintf("col_%d", i), fieldIDGen)
+		field, builder := getArrowTypeAndBuilder(memory.DefaultAllocator, sample, fmt.Sprintf("col_%d", i), fieldIDGen)
 		fields[i] = field
 		builder.Release()
 	}
-	plan := planArrowBindings(arrow.NewSchema(fields, nil), dictionaryColumns)
+	return arrow.NewSchema(fields, nil), nil
+}
 
+// convertBindingsToArrowBinary returns one IPC stream per chunk and the number
+// of streams using a dictionary for each ordinal in dictionaryColumns.
+func convertBindingsToArrowBinary(rows [][]interface{}, schema *arrow.Schema, batchSize int, dictionaryColumns []int) ([][]byte, []int, error) {
+	mem := memory.DefaultAllocator
+	plan := planArrowBindings(schema, dictionaryColumns)
+	totalRows := len(rows)
 	numChunks := 1 + (totalRows-1)/batchSize
 	results := make([][]byte, numChunks)
 	dictionaryChunks := make([]int, len(dictionaryColumns))
@@ -299,7 +288,7 @@ func makeFieldWithID(name string, dataType arrow.DataType, nullable bool, fieldI
 // getArrowTypeAndBuilder return Arrow type and corresponding builder based on Go value
 func getArrowTypeAndBuilder(mem memory.Allocator, value interface{}, fieldName string, fieldIDGen *fieldIDGenerator) (arrow.Field, array.Builder) {
 	// explicitly handle nil value: return Null type
-	// note: since convertBindingsToArrowBinary will scan all rows to find the first non-nil value,
+	// note: since inferArrowBindingSchema scans all rows to find the first non-nil value,
 	// only when all values in a column are nil will it reach here
 	if value == nil {
 		return makeFieldWithID(fieldName, arrow.Null, true, fieldIDGen.next()), array.NewNullBuilder(mem)

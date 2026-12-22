@@ -26,28 +26,41 @@ type arrowBindingPlan struct {
 	dictionaries     []bindingDictionaryField
 }
 
+func isArrowBindingDictionaryType(typ arrow.DataType) bool {
+	if list, ok := typ.(*arrow.ListType); ok {
+		typ = list.Elem()
+	}
+	return typ.ID() == arrow.STRING
+}
+
+func hasArrowBindingDictionaryCandidate(schema *arrow.Schema) bool {
+	for i := range schema.NumFields() {
+		if isArrowBindingDictionaryType(schema.Field(i).Type) {
+			return true
+		}
+	}
+	return false
+}
+
 func planArrowBindings(plain *arrow.Schema, hints []int) arrowBindingPlan {
 	plan := arrowBindingPlan{plain: plain, preferred: plain}
 	var fields []arrow.Field
 	for _, i := range hints {
 		field := plain.Field(i)
+		if !isArrowBindingDictionaryType(field.Type) {
+			continue
+		}
 		// Keep the index type fixed so that fitting columns can keep the
 		// preferred schema even if cardinality grows past the int8 range.
 		dictType := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int16, ValueType: arrow.BinaryTypes.String}
 		spec := bindingDictionaryField{ordinal: i}
-		switch typ := field.Type.(type) {
-		case *arrow.StringType:
-			field.Type = dictType
-		case *arrow.ListType:
+		if typ, ok := field.Type.(*arrow.ListType); ok {
 			elem := typ.ElemField()
-			if elem.Type.ID() != arrow.STRING {
-				continue
-			}
 			spec.list = true
 			elem.Type = dictType
 			field.Type = arrow.ListOfField(elem)
-		default:
-			continue
+		} else {
+			field.Type = dictType
 		}
 		if fields == nil {
 			fields = plain.Fields()

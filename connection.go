@@ -602,6 +602,11 @@ func (conn *ClickzettaConn) execStatement(ctx context.Context, query string, bin
 				return nil, fmt.Errorf("invalid arrow_batch_size: want a positive integer")
 			}
 		}
+		rows := bindings[0].Value.([][]interface{})
+		bindingSchema, err := inferArrowBindingSchema(rows)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)
+		}
 		var dictionaryHints arrowDictionaryHints
 		if len(settings) == 0 {
 			// Prefix hints can change how a statement is interpreted. Resolve
@@ -611,14 +616,13 @@ func (conn *ClickzettaConn) execStatement(ctx context.Context, query string, bin
 				virtualCluster: virtualCluster,
 				path:           [3]string{catalog, schema, ""},
 			}
-			rows := bindings[0].Value.([][]interface{})
-			dictionaryHints = conn.arrowDictionaryColumns(ctx, query, key, len(rows[0]))
+			dictionaryHints = conn.arrowDictionaryColumns(ctx, query, key, bindingSchema)
 			if err := ctx.Err(); err != nil {
 				return finalResponse, err
 			}
 		}
 		var dictionaryChunks []int
-		arrowBinary, dictionaryChunks, err = convertBindingsToArrowBinary(bindings, batchSize, dictionaryHints.ordinals)
+		arrowBinary, dictionaryChunks, err = convertBindingsToArrowBinary(rows, bindingSchema, batchSize, dictionaryHints.ordinals)
 		if err != nil {
 			logger.WithContext(conn.ctx).Errorf("failed to convert bindings to arrow format: %v", err)
 			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)

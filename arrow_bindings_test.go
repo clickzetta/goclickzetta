@@ -106,8 +106,11 @@ func TestArrowBindingsAdaptiveDictionary(t *testing.T) {
 		}
 		rows[i] = arrowDictionaryTestRow(i, value, lastElement)
 	}
-	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
-	adaptive, counts, err := convertBindingsToArrowBinary(bindings, batchSize, []int{0, 1, 2})
+	schema, err := inferArrowBindingSchema(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adaptive, counts, err := convertBindingsToArrowBinary(rows, schema, batchSize, []int{0, 1, 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,12 +135,15 @@ func TestArrowBindingsDictionaryUsesRawCostBeforeCompression(t *testing.T) {
 		// those neighboring repeats cheaply even without a dictionary.
 		rows[i] = arrowDictionaryTestRow(row, value, value)
 	}
-	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
-	plain, _, err := convertBindingsToArrowBinary(bindings, rowCount, nil)
+	schema, err := inferArrowBindingSchema(rows)
 	if err != nil {
 		t.Fatal(err)
 	}
-	adaptive, _, err := convertBindingsToArrowBinary(bindings, rowCount, []int{0, 1, 2})
+	plain, _, err := convertBindingsToArrowBinary(rows, schema, rowCount, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adaptive, _, err := convertBindingsToArrowBinary(rows, schema, rowCount, []int{0, 1, 2})
 	if err != nil {
 		t.Fatal(err)
 	}

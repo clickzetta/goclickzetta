@@ -207,11 +207,11 @@ For Arrow INSERTs with an explicit target column list (including GORM batch crea
 ALTER TABLE my_table CHANGE COLUMN my_column SET PROPERTIES ('maybe_low_cardinality'='true');
 ```
 
-The driver caches column properties by fully qualified table and connection pool for five minutes, including tables without any marked columns. Concurrent cache misses for the same table share one `DESC EXTENDED` lookup. If the lookup fails, inserts use plain IPC and retry the lookup after 30 seconds. SQL forms where the driver cannot determine the target or column order also use plain IPC.
+The driver looks up column properties only if the inferred Arrow schema contains a string or string-list column. It caches properties by fully qualified table and connection pool for five minutes, including tables without any marked columns. Concurrent cache misses for the same table share one `DESC EXTENDED` lookup. If the lookup fails, inserts use plain IPC and retry the lookup after 30 seconds. SQL forms where the driver cannot determine the target or column order also use plain IPC.
 
 Marked string or string-list columns start with dictionary encoding and fixed 16-bit indices. The driver checks the uncompressed byte cost as the dictionary grows. If a column stops fitting, the driver rebuilds only that column as plain and adjusts the schema before serializing. A batch with no fallbacks reuses the planned schema. Each IPC stream is ZSTD-compressed once, so the estimate does not guarantee fewer wire bytes.
 
-If the Arrow INSERT includes columns marked `maybe_low_cardinality`, the submitted SQL includes a comment reporting the dictionary results before the final semicolon:
+If the driver finds columns marked `maybe_low_cardinality` in the Arrow INSERT, the submitted SQL includes a comment reporting the dictionary results before the final semicolon:
 
 ```sql
 INSERT INTO my_table (status) USING ARROW

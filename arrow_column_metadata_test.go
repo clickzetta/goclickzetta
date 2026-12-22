@@ -133,9 +133,46 @@ func TestArrowInsertCommentQuotesColumnNames(t *testing.T) {
 	}
 }
 
+func TestArrowDictionaryMetadataLookupForStringList(t *testing.T) {
+	mock := &recordingMockClient{body: arrowDescribeResponse(t, [][]interface{}{
+		{"tags", "array<string>", ""},
+		{"\n# Column properties", "", ""},
+		{"tags", ` properties((("maybe_low_cardinality","true")))`, ""},
+	})}
+	conn := newTestConnWithRetries(mock, 1)
+	conn.cfg.Schema = "public"
+	conn.arrowMetadata = &arrowColumnMetadataCache{}
+	enabled := "true"
+	conn.cfg.Params["separate_params"] = &enabled
+
+	rows := make([][]interface{}, 128)
+	rows[0] = []interface{}{nil}
+	tags := []string{strings.Repeat("repeated tag ", 8)}
+	for i := 1; i < len(rows); i++ {
+		rows[i] = []interface{}{tags}
+	}
+	const insert = "INSERT INTO target (tags) USING ARROW"
+	if _, err := conn.ExecContext(context.Background(), insert, []driver.NamedValue{{Ordinal: 1, Value: rows}}); err != nil {
+		t.Fatal(err)
+	}
+	submits := mock.requestsTo(string(SubmitJobRequestPath))
+	if len(submits) != 2 {
+		t.Fatalf("expected one DESC and one INSERT, got %d submits", len(submits))
+	}
+	query := parseRequest(t, submits[1].body).GetArray("jobDesc", "sqlJob", "query")
+	want := insert + "\n-- Arrow IPC: dictionary_columns=1; chunks=1; maybe_low_cardinality_plain=[]\n;"
+	if len(query) != 1 || string(query[0].GetStringBytes()) != want {
+		t.Fatalf("submitted SQL = %v, want %q", query, want)
+	}
+}
+
 func arrowDescribeResponse(t *testing.T, rows [][]interface{}) []byte {
 	t.Helper()
-	chunks, _, err := convertBindingsToArrowBinary([]driver.NamedValue{{Value: rows}}, len(rows), nil)
+	schema, err := inferArrowBindingSchema(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, _, err := convertBindingsToArrowBinary(rows, schema, len(rows), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -159,11 +159,11 @@ type arrowDictionaryHints struct {
 	columnNames []string // INSERT column order, indexed by ordinal
 }
 
-func (conn *ClickzettaConn) arrowDictionaryColumns(ctx context.Context, query string, key arrowMetadataKey, columnCount int) arrowDictionaryHints {
-	if conn.arrowMetadata == nil {
+func (conn *ClickzettaConn) arrowDictionaryColumns(ctx context.Context, query string, key arrowMetadataKey, schema *arrow.Schema) arrowDictionaryHints {
+	if conn.arrowMetadata == nil || !hasArrowBindingDictionaryCandidate(schema) {
 		return arrowDictionaryHints{}
 	}
-	key, columns := arrowInsertTarget(query, key, columnCount)
+	key, columns := arrowInsertTarget(query, key, schema.NumFields())
 	if columns == nil {
 		return arrowDictionaryHints{}
 	}
