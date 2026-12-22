@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
 func TestArrowBindingsBatchSize(t *testing.T) {
@@ -88,5 +90,182 @@ func checkArrowBindingBatch(t *testing.T, payload []byte, offset, wantRows int64
 	}
 	if reader.Next() || reader.Err() != nil {
 		t.Fatalf("expected one batch per input, reader error: %v", reader.Err())
+	}
+}
+
+func TestArrowBindingsAdaptiveDictionary(t *testing.T) {
+	const batchSize = 2048
+	prefix := strings.Repeat("parameter data ", 16)
+	rows := make([][]interface{}, 2*batchSize)
+	for i := range rows {
+		value := prefix + strconv.Itoa(i)
+		lastElement := value + "/other"
+		if i < batchSize {
+			value = prefix + strconv.Itoa(i%8)
+			lastElement = value
+		}
+		rows[i] = arrowDictionaryTestRow(i, value, lastElement)
+	}
+	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
+	adaptive, err := convertBindingsToArrowBinary(bindings, batchSize, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(adaptive) != 2 {
+		t.Fatalf("got %d streams, want two independent streams", len(adaptive))
+	}
+	checkDictionaryBindingBatch(t, adaptive[0], rows[:batchSize], arrow.DICTIONARY, arrow.DICTIONARY)
+	checkDictionaryBindingBatch(t, adaptive[1], rows[batchSize:], arrow.STRING, arrow.STRING)
+}
+
+func TestArrowBindingsDictionaryUsesRawCostBeforeCompression(t *testing.T) {
+	const rowCount = 2048
+	prefix := strings.Repeat("parameter data ", 16)
+	rows := make([][]interface{}, rowCount)
+	for i := range rows {
+		row := rowCount + i
+		value := prefix + strconv.Itoa(row)
+		// Only the list repeats each distinct value. Plain ZSTD can compress
+		// those neighboring repeats cheaply even without a dictionary.
+		rows[i] = arrowDictionaryTestRow(row, value, value)
+	}
+	bindings := []driver.NamedValue{{Ordinal: 1, Value: rows}}
+	plain, err := convertBindingsToArrowBinary(bindings, rowCount, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adaptive, err := convertBindingsToArrowBinary(bindings, rowCount, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plain) != 1 || len(adaptive) != 1 {
+		t.Fatalf("want one stream per encoding; got %d plain and %d adaptive", len(plain), len(adaptive))
+	}
+	checkDictionaryBindingBatch(t, adaptive[0], rows, arrow.STRING, arrow.DICTIONARY)
+	if len(adaptive[0]) <= len(plain[0]) {
+		t.Fatalf("expected the fixture's dictionary IPC (%d bytes) to exceed plain IPC (%d bytes)", len(adaptive[0]), len(plain[0]))
+	}
+}
+
+func arrowDictionaryTestRow(i int, value, lastElement string) []interface{} {
+	var str, list interface{} = value, []interface{}{value, nil, lastElement}
+	if i%17 == 1 {
+		str = nil
+	}
+	if i%19 == 1 {
+		list = nil
+	}
+	return []interface{}{str, list, strconv.Itoa(i)}
+}
+
+func checkDictionaryBindingBatch(t *testing.T, payload []byte, rows [][]interface{}, scalarType, listElementType arrow.Type) {
+	t.Helper()
+	reader, err := ipc.NewReader(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Release()
+	if !reader.Next() {
+		t.Fatalf("cannot read Arrow record: %v", reader.Err())
+	}
+	record := reader.Record()
+	list, ok := record.Column(1).(*array.List)
+	if !ok || record.NumRows() != int64(len(rows)) {
+		t.Fatal("expected the original list column and row count")
+	}
+	if got := record.Column(0).DataType().ID(); got != scalarType {
+		t.Fatalf("scalar type = %v, want %v", got, scalarType)
+	}
+	if got := list.ListValues().DataType().ID(); got != listElementType {
+		t.Fatalf("list element type = %v, want %v", got, listElementType)
+	}
+	if record.Column(2).DataType().ID() != arrow.STRING {
+		t.Fatal("unique strings must remain plain")
+	}
+	listType := record.Schema().Field(1).Type.(*arrow.ListType)
+	if id, ok := listType.ElemField().Metadata.GetValue("PARQUET:field_id"); !ok || id != "3" {
+		t.Fatalf("lost list element field ID: %q", id)
+	}
+	checkValue := func(col arrow.Array, i int, want interface{}) {
+		t.Helper()
+		if col.IsNull(i) != (want == nil) || want != nil && col.ValueStr(i) != want.(string) {
+			t.Fatalf("unexpected value at row or element %d", i)
+		}
+	}
+	for i, row := range rows {
+		checkValue(record.Column(0), i, row[0])
+		checkValue(record.Column(2), i, row[2])
+		if list.IsNull(i) != (row[1] == nil) {
+			t.Fatalf("unexpected list validity at row %d", i)
+		}
+		if row[1] != nil {
+			start, end := list.ValueOffsets(i)
+			want := row[1].([]interface{})
+			if end-start != int64(len(want)) {
+				t.Fatalf("wrong list length at row %d", i)
+			}
+			for j, value := range want {
+				checkValue(list.ListValues(), int(start)+j, value)
+			}
+		}
+	}
+	if reader.Next() || reader.Err() != nil {
+		t.Fatalf("expected one batch per input, reader error: %v", reader.Err())
+	}
+}
+
+func TestArrowBindingDictionaryIndexWidth(t *testing.T) {
+	for _, tc := range []struct {
+		ndv  int
+		want arrow.Type
+	}{
+		{128, arrow.INT8},
+		{129, arrow.INT16},
+	} {
+		t.Run(strconv.Itoa(tc.ndv), func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			builder := array.NewStringBuilder(mem)
+			defer builder.Release()
+			for i := 0; i < 2048; i++ {
+				builder.Append(strings.Repeat("value ", 8) + strconv.Itoa(i%tc.ndv))
+			}
+			col := builder.NewArray().(*array.String)
+			defer col.Release()
+			encoded := dictionaryBindingStrings(col, mem)
+			if encoded == nil {
+				t.Fatal("expected dictionary encoding")
+			}
+			defer encoded.Release()
+			if got := encoded.Indices().DataType().ID(); got != tc.want {
+				t.Fatalf("index type = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestArrowBindingDictionaryUsesByteCostForSkew(t *testing.T) {
+	const rows = 2048
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	builder := array.NewStringBuilder(mem)
+	defer builder.Release()
+	long := strings.Repeat("repeated value ", 64)
+	for i := 0; i < rows; i++ {
+		if i%4 == 0 {
+			builder.Append(long)
+		} else {
+			builder.Append(strconv.Itoa(i))
+		}
+	}
+	col := builder.NewArray().(*array.String)
+	defer col.Release()
+	encoded := dictionaryBindingStrings(col, mem)
+	if encoded == nil {
+		t.Fatal("expected dictionary candidate despite most strings being unique")
+	}
+	defer encoded.Release()
+	if got, want := encoded.Dictionary().Len(), 3*rows/4+1; got != want {
+		t.Fatalf("dictionary length = %d, want %d", got, want)
 	}
 }

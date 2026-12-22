@@ -171,6 +171,7 @@ Additional parameters can be appended to the DSN as query string key-value pairs
 
 * **separate_params**: When set to `true`, INSERT statements will send parameter bindings as Arrow IPC binary data instead of interpolating them into the SQL string. This is recommended for bulk INSERT operations as it avoids SQL injection risks and improves performance. Default value is `false`.
 * **arrow_batch_size**: Maximum rows per Arrow record batch for batch INSERTs that use `separate_params`. Each batch is sent as its own IPC stream in `binaryValues.inputs` within the same SQL job. Accepts a positive integer. Defaults to `10000`.
+* **arrow_dictionary**: Set to `true` to choose dictionary encoding for repetitive strings and string-list elements based on estimated uncompressed Arrow buffer sizes. Each batch is serialized and ZSTD-compressed once. The resulting IPC stream is not guaranteed to be smaller than plain encoding. Defaults to `false`; enable only with a server that accepts the resulting Arrow dictionary types.
 
 Example DSN with `separate_params`:
 ```
