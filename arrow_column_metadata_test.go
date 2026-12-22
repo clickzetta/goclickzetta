@@ -117,7 +117,7 @@ func TestArrowInsertCommentReportsMixedAndFullFallback(t *testing.T) {
 		t.Fatalf("expected one INSERT and no metadata lookup, got %d submits", len(submits))
 	}
 	query := parseRequest(t, submits[0].body).GetArray("jobDesc", "sqlJob", "query")
-	want := "-- Arrow IPC: dictionary_columns=1; chunks=2; maybe_low_cardinality_plain=[\"trace id\":2/2, \"Status\":1/2]\n" + insert + "\n;"
+	want := insert + "\n-- Arrow IPC: dictionary_columns=1; chunks=2; maybe_low_cardinality_plain=[\"trace id\":2/2, \"Status\":1/2]\n;"
 	if len(query) != 1 || string(query[0].GetStringBytes()) != want {
 		t.Fatalf("submitted SQL = %v, want %q", query, want)
 	}
@@ -125,10 +125,10 @@ func TestArrowInsertCommentReportsMixedAndFullFallback(t *testing.T) {
 
 func TestArrowInsertCommentQuotesColumnNames(t *testing.T) {
 	hints := arrowDictionaryHints{ordinals: []int{0}, columnNames: []string{"a\r\n*/b"}}
-	query := hints.annotateSQL("INSERT", 1, []int{0})
-	comment, sql, ok := strings.Cut(query, "\n")
-	if !ok || sql != "INSERT" || strings.ContainsRune(comment, '\r') ||
-		!strings.Contains(comment, `"a\r\n*/b":1/1`) {
+	const insert = "INSERT INTO target (col) USING ARROW"
+	query := hints.annotateSQL(insert+"\n;", 1, []int{0})
+	want := insert + "\n" + `-- Arrow IPC: dictionary_columns=0; chunks=1; maybe_low_cardinality_plain=["a\r\n*/b":1/1]` + "\n;"
+	if query != want {
 		t.Fatalf("unexpected comment or SQL: %q", query)
 	}
 }

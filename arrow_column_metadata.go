@@ -192,8 +192,12 @@ func (h arrowDictionaryHints) annotateSQL(query string, numChunks int, dictionar
 			numDictColumns++
 		}
 	}
+	// execStatement adds a newline before the terminator. Keep the terminator
+	// on its own line after the comment.
+	query, terminated := strings.CutSuffix(query, "\n;")
 	var sql strings.Builder
-	fmt.Fprintf(&sql, "-- Arrow IPC: dictionary_columns=%d; chunks=%d; maybe_low_cardinality_plain=[", numDictColumns, numChunks)
+	sql.WriteString(query)
+	fmt.Fprintf(&sql, "\n-- Arrow IPC: dictionary_columns=%d; chunks=%d; maybe_low_cardinality_plain=[", numDictColumns, numChunks)
 	separator := ""
 	for i, ordinal := range h.ordinals {
 		if plain := numChunks - dictionaryChunks[i]; plain > 0 {
@@ -203,7 +207,9 @@ func (h arrowDictionaryHints) annotateSQL(query string, numChunks int, dictionar
 		}
 	}
 	sql.WriteString("]\n")
-	sql.WriteString(query)
+	if terminated {
+		sql.WriteByte(';')
+	}
 	return sql.String()
 }
 
