@@ -76,6 +76,11 @@ type ClickzettaConn struct {
 const traceTimingFlag = "trace_timing"
 
 const (
+	queryTagParam     = "query_tag"
+	maxQueryTagLength = 1000
+)
+
+const (
 	maxResponseErrorCodeBytes    = 128
 	maxResponseErrorMessageBytes = 1024
 )
@@ -336,14 +341,34 @@ func formatJobFailure(jobID string, responseJson *fastjson.Value) string {
 func mergeDriverFlagHints(hints map[string]interface{}, flags DriverFlags, escapeMode sqlEscapeMode) {
 	for k, v := range flags {
 		switch k {
-		case traceTimingFlag:
-			// handled separately as a structured request parameter
+		case traceTimingFlag, queryTagParam:
+			// handled separately by the driver
 			continue
 		default:
 			hints[k] = v
 		}
 	}
 	hints[stringLiteralEscapeModeHint] = string(escapeMode)
+}
+
+// isQueryTagPrefix recognizes query_tag and SET query_tag before the equals sign.
+func isQueryTagPrefix(key string) bool {
+	key = strings.TrimSpace(key)
+	if len(key) > 4 && strings.EqualFold(key[:3], "set") && strings.ContainsRune(" \t\n\r", rune(key[3])) {
+		key = strings.TrimSpace(key[4:])
+	}
+	return strings.EqualFold(key, queryTagParam)
+}
+
+// unquotePrefixValue removes one pair of matching quotes, as JDBC does.
+func unquotePrefixValue(value string) string {
+	if len(value) >= 2 {
+		first := value[0]
+		if first == value[len(value)-1] && (first == '\'' || first == '"') {
+			return value[1 : len(value)-1]
+		}
+	}
+	return value
 }
 
 func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, id jobId, bindings []driver.NamedValue) (*execResponse, error) {
@@ -376,6 +401,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, id j
 	}
 	hints["cz.sql.adhoc.default.format"] = format
 	hints["cz.storage.csv.asjdbc"] = "false"
+	var queryTag string
 	// Forward server-side DSN parameters as hints. A few parameters are
 	// client-side controls and are handled explicitly below or by the retry and
 	// tracing paths; sending those raw would produce conflicting requests.
@@ -385,6 +411,8 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, id j
 				continue
 			}
 			switch key {
+			case queryTagParam:
+				queryTag = *value
 			case "resultFormat", "sdk.query.max.retries", traceTimingFlag, stringLiteralEscapeModeHint:
 				continue
 			default:
@@ -424,22 +452,34 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, id j
 	query = query + "\n;"
 
 	for _, hint := range multiQueries[:len(multiQueries)-1] {
-		hintKV := strings.Split(hint, "=")
-		if len(hintKV) != 2 {
+		key, value, found := strings.Cut(hint, "=")
+		if found && isQueryTagPrefix(key) {
+			if tag := unquotePrefixValue(strings.TrimSpace(value)); tag != "" {
+				queryTag = tag
+			}
+			continue
+		}
+		if !found || strings.Contains(value, "=") {
 			logger.WithContext(conn.ctx).Errorf("invalid hint: %v", hint)
 			return nil, driver.ErrSkip
 		}
-		if hintKV[0] == "sdk.job.timeout" {
-			timeout, err := strconv.Atoi(hintKV[1])
+		if key == "sdk.job.timeout" {
+			timeout, err := strconv.Atoi(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid sdk.job.timeout hint %q: %w", hintKV[1], err)
+				return nil, fmt.Errorf("invalid sdk.job.timeout hint %q: %w", value, err)
 			}
 			sdkJobTimeout = timeout
 			continue
 		}
-		hints[hintKV[0]] = hintKV[1]
+		hints[key] = value
 	}
 	mergeDriverFlagHints(hints, flags, escapeMode)
+	if tag := flags[queryTagParam]; tag != "" {
+		queryTag = tag
+	}
+	if n := utf8.RuneCountInString(queryTag); n > maxQueryTagLength {
+		return nil, fmt.Errorf("query_tag is %d characters long, the limit is %d", n, maxQueryTagLength)
+	}
 
 	// use bindings to fill the ? placeholders in query
 	if len(bindings) > 0 {
@@ -481,6 +521,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, id j
 		JobTimeout:           3000,
 		UserAgent:            clientIP(conn.cfg.Service),
 		Priority:             0,
+		QueryTag:             queryTag,
 	}
 
 	request := jobRequest{
