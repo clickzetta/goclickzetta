@@ -2,12 +2,14 @@ package goclickzetta
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -655,6 +657,10 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	headers["Content-Type"] = "application/json"
 	headers["instanceName"] = conn.cfg.Instance
 	headers["X-ClickZetta-Token"] = conn.token(ctx)
+	submitHeaders, submitBody, err := conn.encodeSubmitRequest(headers, jsonData)
+	if err != nil {
+		return nil, err
+	}
 
 	// submit job with retry logic (aligned with Java CZStatement.submitJob)
 	maxRetries := conn.getMaxRetries()
@@ -668,7 +674,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 
 	for tried := 1; tried <= maxRetries && !conn.jobIsCancelled(); tried++ {
 		submitStart := trace.start()
-		responseJson, stream, err = getHTTPResponseJSON(ctx, headers, string(SubmitJobRequestPath), conn, jsonData)
+		responseJson, stream, err = getHTTPResponseJSON(ctx, submitHeaders, string(SubmitJobRequestPath), conn, submitBody)
 		if err != nil {
 			if trace.enabled {
 				trace.record(id.ID, "submit_job_error", submitStart, "attempt", tried, "error", err)
@@ -1032,6 +1038,27 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 		// sleep before next poll
 		time.Sleep(time.Duration(pollIntervalMs) * time.Millisecond)
 	}
+}
+
+func (conn *ClickzettaConn) encodeSubmitRequest(headers map[string]string, body []byte) (map[string]string, []byte, error) {
+	value := conn.cfg.Params["gzip_request"]
+	if value == nil || !parseConfigBool(*value) {
+		return headers, body, nil
+	}
+
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write(body); err != nil {
+		return nil, nil, fmt.Errorf("compress SQL submit request: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return nil, nil, fmt.Errorf("finish compressing SQL submit request: %w", err)
+	}
+
+	// Polling and cancellation reuse the original headers with plain JSON.
+	compressedHeaders := maps.Clone(headers)
+	compressedHeaders["Content-Encoding"] = "gzip"
+	return compressedHeaders, compressed.Bytes(), nil
 }
 
 func GetHttpResponseMsgToJson(headers map[string]string, path string, connection *ClickzettaConn, jsonData []byte) (*fastjson.Value, []byte, error) {
