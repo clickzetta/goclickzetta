@@ -3,6 +3,7 @@ package goclickzetta
 import (
 	"bytes"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"reflect"
 	"runtime"
