@@ -17,11 +17,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
-// convertBindingsToArrowBinary convert bindings to Arrow IPC binary data
-// bindings is a list of rows, each row contains multiple column values
-func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, dictionary bool) ([][]byte, error) {
+// convertBindingsToArrowBinary returns one IPC stream per chunk and the number
+// of streams using a dictionary for each ordinal in dictionaryColumns.
+func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, dictionaryColumns []int) ([][]byte, []int, error) {
 	if len(bindings) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	mem := memory.DefaultAllocator
@@ -29,28 +29,28 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, d
 	// bindings[0].Value should be [][]interface{} type, containing all rows data
 	rows, ok := bindings[0].Value.([][]interface{})
 	if !ok {
-		return nil, fmt.Errorf("bindings[0].Value is not [][]interface{}")
+		return nil, nil, fmt.Errorf("bindings[0].Value is not [][]interface{}")
 	}
 
 	if len(rows) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// parse first row to determine number of columns
 	firstRow := rows[0]
 	if len(firstRow) == 0 {
-		return nil, fmt.Errorf("first row has no columns")
+		return nil, nil, fmt.Errorf("first row has no columns")
 	}
 
 	numCols := len(firstRow)
 	totalRows := len(rows)
 
-	// global type inference: traverse all rows, find the first non-nil value for each column
-	// this can ensure that all chunks use the same Schema
+	// Infer the logical types once so all chunks agree, even if they use
+	// different physical encodings.
 	columnSamples := make([]interface{}, numCols)
 	for rowIdx, row := range rows {
 		if len(row) != numCols {
-			return nil, fmt.Errorf("row %d has %d columns, expected %d", rowIdx, len(row), numCols)
+			return nil, nil, fmt.Errorf("row %d has %d columns, expected %d", rowIdx, len(row), numCols)
 		}
 		for colIdx, value := range row {
 			if columnSamples[colIdx] == nil && value != nil {
@@ -68,10 +68,12 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, d
 		fields[i] = field
 		builder.Release()
 	}
-	schema := arrow.NewSchema(fields, nil)
+	plan := planArrowBindings(arrow.NewSchema(fields, nil), dictionaryColumns)
 
 	numChunks := 1 + (totalRows-1)/batchSize
 	results := make([][]byte, numChunks)
+	dictionaryChunks := make([]int, len(dictionaryColumns))
+	var dictionaryChunksMu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, runtime.NumCPU())
 	errChan := make(chan error, 1)
@@ -85,7 +87,9 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, d
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			buf, err := processChunk(rows[start:end], schema, mem, dictionary)
+			record := buildArrowBindingRecord(rows[start:end], plan, mem)
+			defer record.Release()
+			buf, err := writeArrowBindingStream(record)
 			if err != nil {
 				select {
 				case errChan <- err:
@@ -94,58 +98,102 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, d
 				return
 			}
 			results[chunkIndex] = buf
+			if len(dictionaryColumns) != 0 {
+				dictionaryChunksMu.Lock()
+				for i, col := range dictionaryColumns {
+					typ := record.Schema().Field(col).Type
+					if list, ok := typ.(*arrow.ListType); ok {
+						typ = list.Elem()
+					}
+					if typ.ID() == arrow.DICTIONARY {
+						dictionaryChunks[i]++
+					}
+				}
+				dictionaryChunksMu.Unlock()
+			}
 		}()
 	}
 	wg.Wait()
 	select {
 	case err := <-errChan:
-		return nil, err
+		return nil, nil, err
 	default:
 	}
 
-	return results, nil
+	return results, dictionaryChunks, nil
 }
 
-func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocator, dictionary bool) ([]byte, error) {
-	numCols := len(schema.Fields())
-	numRows := len(rows)
-
-	// create builder for current chunk based on Schema
+func buildArrowBindingRecord(rows [][]interface{}, plan arrowBindingPlan, mem memory.Allocator) arrow.Record {
+	numCols := plan.plain.NumFields()
 	builders := make([]array.Builder, numCols)
-	for i, field := range schema.Fields() {
-		builders[i] = createBuilderFromType(mem, field.Type)
+	var trials []*bindingDictionaryTrial
+	var plainFallbacks []int
+	if len(plan.dictionaries) != 0 {
+		trials = make([]*bindingDictionaryTrial, numCols)
+		for _, field := range plan.dictionaries {
+			trial := field.start(rows, mem)
+			trials[field.ordinal] = trial
+			if trial == nil {
+				plainFallbacks = append(plainFallbacks, field.ordinal)
+			}
+		}
 	}
-
-	// fill data
-	for _, row := range rows {
-		for colIdx, value := range row {
-			appendValue(builders[colIdx], value)
+	for i := range builders {
+		if trials == nil || trials[i] == nil {
+			builders[i] = createBuilderFromType(mem, plan.plain.Field(i).Type)
 		}
 	}
 
-	// build arrays
+	for rowIndex, row := range rows {
+		for col, value := range row {
+			if b := builders[col]; b != nil {
+				appendValue(b, value)
+			} else if trial := trials[col]; !trial.appendRow(rowIndex, value) {
+				// Discard the trial and replay only this column, including
+				// the row that failed (which may be a partially built list).
+				trial.indices.Release()
+				trials[col] = nil
+				plainFallbacks = append(plainFallbacks, col)
+				b := createBuilderFromType(mem, plan.plain.Field(col).Type)
+				builders[col] = b
+				b.Reserve(len(rows))
+				for _, earlier := range rows[:rowIndex+1] {
+					appendValue(b, earlier[col])
+				}
+			}
+		}
+	}
+
+	schema := plan.preferred
+	if len(plainFallbacks) != 0 {
+		if len(plainFallbacks) == len(plan.dictionaries) {
+			schema = plan.plain
+		} else {
+			fields := schema.Fields()
+			for _, i := range plainFallbacks {
+				fields[i] = plan.plain.Field(i)
+			}
+			metadata := schema.Metadata()
+			schema = arrow.NewSchema(fields, &metadata)
+		}
+	}
+
 	arrays := make([]arrow.Array, numCols)
-	for i, builder := range builders {
-		arrays[i] = builder.NewArray()
-		builder.Release() // after array is created, builder can be released
-	}
-
-	// create and encode RecordBatch
-	record := array.NewRecord(schema, arrays, int64(numRows))
-	defer record.Release()
-	for _, arr := range arrays {
-		defer arr.Release()
-	}
-
-	// Choose the physical schema before writing and compress the batch only once.
-	output := record
-	if dictionary {
-		if encoded := dictionaryBindingRecord(record, mem); encoded != nil {
-			defer encoded.Release()
-			output = encoded
+	for i, b := range builders {
+		if b != nil {
+			arrays[i] = b.NewArray()
+			b.Release()
+		} else {
+			trial := trials[i]
+			arrays[i] = trial.finish(schema.Field(i).Type, len(rows), mem)
+			trial.indices.Release()
 		}
 	}
-	return writeArrowBindingStream(output)
+	record := array.NewRecord(schema, arrays, int64(len(rows)))
+	for _, arr := range arrays {
+		arr.Release()
+	}
+	return record
 }
 
 func writeArrowBindingStream(record arrow.Record) ([]byte, error) {
@@ -193,7 +241,7 @@ func createBuilderFromType(mem memory.Allocator, dt arrow.DataType) array.Builde
 	case *arrow.TimestampType:
 		return array.NewTimestampBuilder(mem, t)
 	case *arrow.ListType:
-		return array.NewListBuilder(mem, t.Elem())
+		return array.NewListBuilderWithField(mem, t.ElemField())
 	case *arrow.MapType:
 		return array.NewMapBuilder(mem, t.KeyType(), t.ItemType(), false)
 	case *arrow.StructType:
