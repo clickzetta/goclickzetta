@@ -19,7 +19,7 @@ import (
 
 // convertBindingsToArrowBinary convert bindings to Arrow IPC binary data
 // bindings is a list of rows, each row contains multiple column values
-func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) ([][]byte, error) {
+func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int, dictionary bool) ([][]byte, error) {
 	if len(bindings) == 0 {
 		return nil, nil
 	}
@@ -85,7 +85,7 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			buf, err := processChunk(rows[start:end], schema, mem)
+			buf, err := processChunk(rows[start:end], schema, mem, dictionary)
 			if err != nil {
 				select {
 				case errChan <- err:
@@ -106,7 +106,7 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 	return results, nil
 }
 
-func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocator) ([]byte, error) {
+func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocator, dictionary bool) ([]byte, error) {
 	numCols := len(schema.Fields())
 	numRows := len(rows)
 
@@ -137,15 +137,27 @@ func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocat
 		defer arr.Release()
 	}
 
-	var buf bytes.Buffer
-	// use ZSTD compression
-	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
-	defer writer.Close()
+	// Choose the physical schema before writing and compress the batch only once.
+	output := record
+	if dictionary {
+		if encoded := dictionaryBindingRecord(record, mem); encoded != nil {
+			defer encoded.Release()
+			output = encoded
+		}
+	}
+	return writeArrowBindingStream(output)
+}
 
+func writeArrowBindingStream(record arrow.Record) ([]byte, error) {
+	var buf bytes.Buffer
+	writer := ipc.NewWriter(&buf, ipc.WithSchema(record.Schema()), ipc.WithZstd())
 	if err := writer.Write(record); err != nil {
+		_ = writer.Close()
 		return nil, fmt.Errorf("failed to write arrow record: %w", err)
 	}
-
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close arrow stream: %w", err)
+	}
 	return buf.Bytes(), nil
 }
 

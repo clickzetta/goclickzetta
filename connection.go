@@ -577,7 +577,9 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 				return nil, fmt.Errorf("invalid arrow_batch_size: want a positive integer")
 			}
 		}
-		arrowBinary, err = convertBindingsToArrowBinary(bindings, batchSize)
+		dictionary := conn.cfg.Params["arrow_dictionary"]
+		enableDictionary := dictionary != nil && parseConfigBool(*dictionary)
+		arrowBinary, err = convertBindingsToArrowBinary(bindings, batchSize, enableDictionary)
 		if err != nil {
 			logger.WithContext(conn.ctx).Errorf("failed to convert bindings to arrow format: %v", err)
 			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)
