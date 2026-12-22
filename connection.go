@@ -577,7 +577,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	headers["Content-Type"] = "application/json"
 	headers["instanceName"] = conn.cfg.Instance
 	headers["X-ClickZetta-Token"] = conn.token(ctx)
-	submitHeaders, submitBody, err := conn.encodeGatewayRequest(headers, jsonData)
+	submitHeaders, submitBody, err := conn.encodeSubmitRequest(headers, jsonData)
 	if err != nil {
 		return nil, err
 	}
@@ -940,7 +940,7 @@ func (conn *ClickzettaConn) retryGetResult(ctx context.Context, id jobId, header
 	}
 }
 
-func (conn *ClickzettaConn) encodeGatewayRequest(headers map[string]string, body []byte) (map[string]string, []byte, error) {
+func (conn *ClickzettaConn) encodeSubmitRequest(headers map[string]string, body []byte) (map[string]string, []byte, error) {
 	value := conn.cfg.Params["gzip_request"]
 	if value == nil || !parseConfigBool(*value) {
 		return headers, body, nil
@@ -949,10 +949,10 @@ func (conn *ClickzettaConn) encodeGatewayRequest(headers map[string]string, body
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
 	if _, err := writer.Write(body); err != nil {
-		return nil, nil, fmt.Errorf("compress gateway request: %w", err)
+		return nil, nil, fmt.Errorf("compress SQL submit request: %w", err)
 	}
 	if err := writer.Close(); err != nil {
-		return nil, nil, fmt.Errorf("finish compressing gateway request: %w", err)
+		return nil, nil, fmt.Errorf("finish compressing SQL submit request: %w", err)
 	}
 
 	// Polling and cancellation reuse the original headers with plain JSON.
@@ -1610,11 +1610,7 @@ func (conn *ClickzettaConn) gatewayCall(message proto.Message, method ingestion.
 	headers["Content-Type"] = "application/json"
 	headers["instanceName"] = conn.cfg.Instance
 	headers["X-ClickZetta-Token"] = token
-	headers, body, err := conn.encodeGatewayRequest(headers, []byte(getwayReqMes))
-	if err != nil {
-		return nil, err
-	}
-	jsonResponse, _, err := GetHttpResponseMsgToJson(headers, string(GETWAYPATH), conn, body)
+	jsonResponse, _, err := GetHttpResponseMsgToJson(headers, string(GETWAYPATH), conn, []byte(getwayReqMes))
 	if err != nil {
 		logger.WithContext(conn.ctx).Errorf("gateway call error: %v", err)
 		return nil, err

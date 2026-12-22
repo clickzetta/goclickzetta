@@ -17,7 +17,7 @@ import (
 	"github.com/valyala/fastjson"
 )
 
-func TestGatewayRequestGzip(t *testing.T) {
+func TestSubmitRequestGzip(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		dsnParam string
@@ -104,7 +104,7 @@ func TestGatewayRequestGzip(t *testing.T) {
 			for i, path := range wantPaths {
 				got := requests[i]
 				wantEncoding := ""
-				if path == SubmitJobRequestPath || path == GETWAYPATH {
+				if path == SubmitJobRequestPath {
 					wantEncoding = tc.encoding
 				}
 				if got.path != string(path) || got.encoding != wantEncoding {
