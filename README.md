@@ -114,6 +114,13 @@ ${username}:${pwd}@${protocol}(${service}/${schema}?virtualCluster=${vc}&workspa
 Optional query parameters:
 
 * **magic_token**: Uses an existing JWT token and skips username/password login.
+* **query_tag** attaches a tag to SQL jobs as `jobDesc.queryTag` so you can find them in job history.
+  Add `&query_tag=nightly_etl` to the DSN to set the connection default. For a single statement,
+  use a prefix such as `SET query_tag='nightly_etl'; SELECT 1` or `query_tag=nightly_etl; SELECT 1`.
+  You can also pass a context from `goclickzetta.WithDriverFlags(ctx, goclickzetta.DriverFlags{"query_tag": "nightly_etl"})`
+  to a context-aware query or exec call. A non-empty context flag takes precedence over a non-empty SQL prefix,
+  which takes precedence over the DSN. The driver rejects tags longer than 1000 characters before submission.
+  A standalone `SET query_tag=...` is sent as SQL and applies no default to later statements.
 * **sdk.query.max.retries**: Sets the maximum number of submit and polling retries. The default is `10`.
 * **trace_timing**: Enables phase-level query timing logs. Timing records are emitted at debug level and do not include SQL text or response payloads.
 
