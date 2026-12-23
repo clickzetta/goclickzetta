@@ -20,25 +20,9 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// convertBindingsToArrowBinary convert bindings to Arrow IPC binary data
-// bindings is a list of rows, each row contains multiple column values
-func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) ([][]byte, error) {
-	if len(bindings) == 0 {
-		return nil, nil
-	}
-
-	mem := memory.DefaultAllocator
-
-	// bindings[0].Value should be [][]interface{} type, containing all rows data
-	rows, ok := bindings[0].Value.([][]interface{})
-	if !ok {
-		return nil, fmt.Errorf("bindings[0].Value is not [][]interface{}")
-	}
-
-	if len(rows) == 0 {
-		return nil, nil
-	}
-
+// inferArrowBindingSchema validates the batch and infers one logical schema
+// for the metadata lookup and all IPC chunks. The caller provides a nonempty batch.
+func inferArrowBindingSchema(rows [][]interface{}) (*arrow.Schema, error) {
 	// parse first row to determine number of columns
 	firstRow := rows[0]
 	if len(firstRow) == 0 {
@@ -46,10 +30,9 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 	}
 
 	numCols := len(firstRow)
-	totalRows := len(rows)
 
-	// global type inference: traverse all rows, find the first non-nil value for each column
-	// this can ensure that all chunks use the same Schema
+	// Infer the logical types once so all chunks agree, even if they use
+	// different physical encodings.
 	columnSamples := make([]interface{}, numCols)
 	for rowIdx, row := range rows {
 		if len(row) != numCols {
@@ -67,14 +50,23 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 	fieldIDGen := &fieldIDGenerator{nextID: 1}
 	for i, sample := range columnSamples {
 		// Use a temporary builder just to get the Field type
-		field, builder := getArrowTypeAndBuilder(mem, sample, fmt.Sprintf("col_%d", i), fieldIDGen)
+		field, builder := getArrowTypeAndBuilder(memory.DefaultAllocator, sample, fmt.Sprintf("col_%d", i), fieldIDGen)
 		fields[i] = field
 		builder.Release()
 	}
-	schema := arrow.NewSchema(fields, nil)
+	return arrow.NewSchema(fields, nil), nil
+}
 
+// convertBindingsToArrowBinary returns one IPC stream per chunk and the number
+// of streams using a dictionary for each ordinal in dictionaryColumns.
+func convertBindingsToArrowBinary(rows [][]interface{}, schema *arrow.Schema, batchSize int, dictionaryColumns []int) ([][]byte, []int, error) {
+	mem := memory.DefaultAllocator
+	plan := planArrowBindings(schema, dictionaryColumns)
+	totalRows := len(rows)
 	numChunks := 1 + (totalRows-1)/batchSize
 	results := make([][]byte, numChunks)
+	dictionaryChunks := make([]int, len(dictionaryColumns))
+	var dictionaryChunksMu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, runtime.NumCPU())
 	errChan := make(chan error, 1)
@@ -91,7 +83,9 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			buf, err := processChunk(chunkRows, schema, mem)
+			record := buildArrowBindingRecord(chunkRows, plan, mem)
+			defer record.Release()
+			buf, err := writeArrowBindingStream(record)
 			if err != nil {
 				select {
 				case errChan <- err:
@@ -100,58 +94,114 @@ func convertBindingsToArrowBinary(bindings []driver.NamedValue, batchSize int) (
 				return
 			}
 			results[chunkIndex] = buf
+			if len(dictionaryColumns) != 0 {
+				dictionaryChunksMu.Lock()
+				for i, col := range dictionaryColumns {
+					typ := record.Schema().Field(col).Type
+					if list, ok := typ.(*arrow.ListType); ok {
+						typ = list.Elem()
+					}
+					if typ.ID() == arrow.DICTIONARY {
+						dictionaryChunks[i]++
+					}
+				}
+				dictionaryChunksMu.Unlock()
+			}
 		}(chunkIndex, rows[start:start+chunkSize])
 	}
 	wg.Wait()
 	select {
 	case err := <-errChan:
-		return nil, err
+		return nil, nil, err
 	default:
 	}
 
-	return results, nil
+	return results, dictionaryChunks, nil
 }
 
-func processChunk(rows [][]interface{}, schema *arrow.Schema, mem memory.Allocator) ([]byte, error) {
-	numCols := len(schema.Fields())
-	numRows := len(rows)
-
-	// create builder for current chunk based on Schema
+func buildArrowBindingRecord(rows [][]interface{}, plan arrowBindingPlan, mem memory.Allocator) arrow.Record {
+	numCols := len(plan.plain.Fields())
 	builders := make([]array.Builder, numCols)
-	for i, field := range schema.Fields() {
-		builders[i] = createBuilderFromType(mem, field.Type)
+	var trials []*bindingDictionaryTrial
+	var plainFallbacks []int
+	if len(plan.dictionaries) != 0 {
+		trials = make([]*bindingDictionaryTrial, numCols)
+		for _, field := range plan.dictionaries {
+			trial := field.start(rows, mem)
+			trials[field.ordinal] = trial
+			if trial == nil {
+				plainFallbacks = append(plainFallbacks, field.ordinal)
+			}
+		}
 	}
-
-	// fill data
-	for _, row := range rows {
-		for colIdx, value := range row {
-			appendValue(builders[colIdx], value)
+	for i := range builders {
+		if trials == nil || trials[i] == nil {
+			builders[i] = createBuilderFromType(mem, plan.plain.Field(i).Type)
 		}
 	}
 
-	// build arrays
+	for rowIndex, row := range rows {
+		for col, value := range row {
+			if b := builders[col]; b != nil {
+				appendValue(b, value)
+			} else if trial := trials[col]; !trial.appendRow(rowIndex, value) {
+				// Discard the trial and replay only this column, including
+				// the row that failed (which may be a partially built list).
+				trial.indices.Release()
+				trials[col] = nil
+				plainFallbacks = append(plainFallbacks, col)
+				b := createBuilderFromType(mem, plan.plain.Field(col).Type)
+				builders[col] = b
+				b.Reserve(len(rows))
+				for _, earlier := range rows[:rowIndex+1] {
+					appendValue(b, earlier[col])
+				}
+			}
+		}
+	}
+
+	schema := plan.preferred
+	if len(plainFallbacks) != 0 {
+		if len(plainFallbacks) == len(plan.dictionaries) {
+			schema = plan.plain
+		} else {
+			fields := append([]arrow.Field(nil), schema.Fields()...)
+			for _, i := range plainFallbacks {
+				fields[i] = plan.plain.Field(i)
+			}
+			metadata := schema.Metadata()
+			schema = arrow.NewSchema(fields, &metadata)
+		}
+	}
+
 	arrays := make([]arrow.Array, numCols)
-	for i, builder := range builders {
-		arrays[i] = builder.NewArray()
-		builder.Release() // after array is created, builder can be released
+	for i, b := range builders {
+		if b != nil {
+			arrays[i] = b.NewArray()
+			b.Release()
+		} else {
+			trial := trials[i]
+			arrays[i] = trial.finish(schema.Field(i).Type, len(rows), mem)
+			trial.indices.Release()
+		}
 	}
-
-	// create and encode RecordBatch
-	record := array.NewRecord(schema, arrays, int64(numRows))
-	defer record.Release()
+	record := array.NewRecord(schema, arrays, int64(len(rows)))
 	for _, arr := range arrays {
-		defer arr.Release()
+		arr.Release()
 	}
+	return record
+}
 
+func writeArrowBindingStream(record arrow.Record) ([]byte, error) {
 	var buf bytes.Buffer
-	// use ZSTD compression
-	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
-	defer writer.Close()
-
+	writer := ipc.NewWriter(&buf, ipc.WithSchema(record.Schema()), ipc.WithZstd())
 	if err := writer.Write(record); err != nil {
+		_ = writer.Close()
 		return nil, fmt.Errorf("failed to write arrow record: %w", err)
 	}
-
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close arrow stream: %w", err)
+	}
 	return buf.Bytes(), nil
 }
 
@@ -247,7 +297,7 @@ func makeFieldWithID(name string, dataType arrow.DataType, nullable bool, fieldI
 // getArrowTypeAndBuilder return Arrow type and corresponding builder based on Go value
 func getArrowTypeAndBuilder(mem memory.Allocator, value interface{}, fieldName string, fieldIDGen *fieldIDGenerator) (arrow.Field, array.Builder) {
 	// explicitly handle nil value: return Null type
-	// note: since convertBindingsToArrowBinary will scan all rows to find the first non-nil value,
+	// note: since inferArrowBindingSchema scans all rows to find the first non-nil value,
 	// only when all values in a column are nil will it reach here
 	if value == nil {
 		return makeFieldWithID(fieldName, arrow.Null, true, fieldIDGen.next()), array.NewNullBuilder(mem)
