@@ -13,19 +13,23 @@ type InternalClickzettaDriver interface {
 
 // Connector creates Driver with the specified Config
 type Connector struct {
-	driver InternalClickzettaDriver
-	cfg    Config
+	driver        InternalClickzettaDriver
+	cfg           Config
+	arrowMetadata *arrowColumnMetadataCache
 }
 
 // NewConnector creates a new connector with the given ClickzettaDriver and Config.
 func NewConnector(driver InternalClickzettaDriver, config Config) Connector {
-	return Connector{driver, config}
+	return Connector{driver: driver, cfg: config, arrowMetadata: &arrowColumnMetadataCache{}}
 }
 
 // Connect creates a new connection.
 func (t Connector) Connect(ctx context.Context) (driver.Conn, error) {
-	cfg := t.cfg
-	return t.driver.OpenWithConfig(ctx, cfg)
+	conn, err := t.driver.OpenWithConfig(ctx, t.cfg)
+	if conn, ok := conn.(*ClickzettaConn); ok && conn != nil && t.arrowMetadata != nil {
+		conn.arrowMetadata = t.arrowMetadata
+	}
+	return conn, err
 }
 
 // Driver creates a new driver.

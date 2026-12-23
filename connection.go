@@ -70,9 +70,10 @@ func (e driverTimeoutError) Timeout() bool   { return true }
 func (e driverTimeoutError) Temporary() bool { return true }
 
 type ClickzettaConn struct {
-	ctx      context.Context
-	cfg      *Config
-	internal InternalClient
+	ctx           context.Context
+	cfg           *Config
+	internal      InternalClient
+	arrowMetadata *arrowColumnMetadataCache
 
 	tokenMu      sync.Mutex
 	tokenAt      time.Time
@@ -452,7 +453,8 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 	query = multiQueries[len(multiQueries)-1]
 	query = query + "\n;"
 
-	for _, hint := range multiQueries[:len(multiQueries)-1] {
+	settings := multiQueries[:len(multiQueries)-1]
+	for _, hint := range settings {
 		hintKV := strings.Split(hint, "=")
 		if len(hintKV) != 2 {
 			logger.WithContext(ctx).Errorf("invalid query hint format, hint_length=%d", len(hint))
@@ -469,6 +471,22 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		hints[hintKV[0]] = hintKV[1]
 	}
 	mergeDriverFlagHints(hints, flags, escapeMode)
+
+	schema := conn.cfg.Schema
+	if v, ok := flags["schema"]; ok && v != "" {
+		schema = v
+	}
+	catalog := workspace
+	if v, ok := conn.cfg.Params["catalog"]; ok && v != nil {
+		catalog = *v
+	}
+	if v, ok := flags["catalog"]; ok && v != "" {
+		catalog = v
+	}
+	virtualCluster := conn.cfg.VirtualCluster
+	if v, ok := flags["virtualCluster"]; ok && v != "" {
+		virtualCluster = v
+	}
 
 	isSeparate := false
 	if conn.cfg.Params != nil {
@@ -502,11 +520,31 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 				return nil, fmt.Errorf("invalid arrow_batch_size: want a positive integer")
 			}
 		}
-		arrowBinary, err = convertBindingsToArrowBinary(bindings, batchSize)
+		rows := bindings[0].Value.([][]interface{})
+		bindingSchema, err := inferArrowBindingSchema(rows)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)
+		}
+		var dictionaryHints arrowDictionaryHints
+		if len(settings) == 0 {
+			// Prefix hints can change how a statement is interpreted.
+			key := arrowMetadataKey{
+				workspace:      workspace,
+				virtualCluster: virtualCluster,
+				path:           [3]string{catalog, schema, ""},
+			}
+			dictionaryHints = conn.arrowDictionaryColumns(ctx, query, key, bindingSchema)
+			if err := ctx.Err(); err != nil {
+				return finalResponse, err
+			}
+		}
+		var dictionaryChunks []int
+		arrowBinary, dictionaryChunks, err = convertBindingsToArrowBinary(rows, bindingSchema, batchSize, dictionaryHints.ordinals)
 		if err != nil {
 			logger.WithContext(ctx).Errorf("failed to convert bindings to arrow format: %v", err)
 			return nil, fmt.Errorf("failed to convert bindings to arrow format: %w", err)
 		}
+		query = dictionaryHints.annotateSQL(query, len(arrowBinary), dictionaryChunks)
 	}
 
 	sqlConfig := sqlJobConfig{
@@ -516,22 +554,7 @@ func (conn *ClickzettaConn) execInternal(ctx context.Context, query string, bind
 		Hint:           hints,
 	}
 
-	schema := conn.cfg.Schema
-	if v, ok := flags["schema"]; ok && v != "" {
-		schema = v
-	}
 	sqls := append(make([]string, 0), query)
-	catalog := workspace
-	if v, ok := conn.cfg.Params["catalog"]; ok && v != nil {
-		catalog = *v
-	}
-	if v, ok := flags["catalog"]; ok && v != "" {
-		catalog = v
-	}
-	virtualCluster := conn.cfg.VirtualCluster
-	if v, ok := flags["virtualCluster"]; ok && v != "" {
-		virtualCluster = v
-	}
 	sqljob := sqlJob{
 		Query: sqls,
 		DefaultNamespace: []string{
@@ -795,6 +818,11 @@ func (conn *ClickzettaConn) retryGetResult(ctx context.Context, id jobId, header
 	exceptionSleepMs := 50
 
 	for {
+		if err := ctx.Err(); err != nil {
+			finalResponse.Success = false
+			finalResponse.Message = err.Error()
+			return finalResponse, err
+		}
 		// check timeout
 		if conn.checkJobTimeout(timeout, startTime, id, headers) {
 			logger.WithContext(ctx).Errorf("job timeout, jobid: %v", id.ID)
@@ -1663,10 +1691,19 @@ func buildClickzettaConn(ctx context.Context, config Config) (*ClickzettaConn, e
 
 	// Connector.Connect's ctx only bounds connection setup; detach conn.ctx from
 	// it so canceling or expiring the opening request cannot poison pooled reuse.
+	if config.Params != nil {
+		// SetCatalog must not mutate the shared connector config.
+		params := make(map[string]*string, len(config.Params))
+		for name, value := range config.Params {
+			params[name] = value
+		}
+		config.Params = params
+	}
 	conn := &ClickzettaConn{
-		ctx:          context.Background(),
-		cfg:          &config,
-		tokenRefresh: refresh,
+		ctx:           context.Background(),
+		cfg:           &config,
+		arrowMetadata: &arrowColumnMetadataCache{},
+		tokenRefresh:  refresh,
 	}
 
 	transport := newHTTPTransport()

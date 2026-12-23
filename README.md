@@ -173,6 +173,30 @@ The mode also decides where a string literal ends while the driver scans the sta
 
 The `r`/`R` prefix is recognised while scanning. A raw string processes no escapes, so `r'C:\'` is a complete literal holding one backslash and `length(r'a\\b')` is 4 — the mode does not apply inside one. This matters for statements such as `COPY INTO ... ('escape'=r'\')`, whose literal ends with a backslash. A quote directly behind a name that happens to end in `r` is not treated as a prefix.
 
+### Arrow dictionary encoding
+
+For Arrow INSERTs with an explicit target column list (including GORM batch creates), mark the columns to consider:
+
+```sql
+ALTER TABLE my_table CHANGE COLUMN my_column SET PROPERTIES ('maybe_low_cardinality'='true');
+```
+
+The driver looks up column properties only if the inferred Arrow schema contains a string or string-list column. It caches properties by fully qualified table and connection pool for five minutes, including tables without any marked columns. Concurrent cache misses for the same table share one `DESC EXTENDED` lookup. If the lookup fails, inserts use plain IPC and retry the lookup after 30 seconds. SQL forms where the driver cannot determine the target or column order also use plain IPC.
+
+Marked string or string-list columns start with dictionary encoding and fixed 16-bit indices. The driver checks the uncompressed byte cost as the dictionary grows. If a column stops fitting, the driver rebuilds only that column as plain and adjusts the schema before serializing. A batch with no fallbacks reuses the planned schema. Each IPC stream is ZSTD-compressed once, so the estimate does not guarantee fewer wire bytes.
+
+If the driver finds columns marked `maybe_low_cardinality` in the Arrow INSERT, the submitted SQL includes a comment reporting the dictionary results before the final semicolon:
+
+```sql
+INSERT INTO my_table (status) USING ARROW
+-- Arrow IPC: dictionary_columns=1; chunks=2; maybe_low_cardinality_plain=["status":1/2]
+;
+```
+
+Here one column used a dictionary in at least one chunk, and the marked `status` column used plain encoding in one of the two chunks. Unmarked columns are not listed. If the insert has no marked columns, the comment is omitted.
+
+Set the property to `false` to disable it for a column; existing cache entries can take up to five minutes to expire. Only mark columns when the server accepts Arrow IPC dictionary types. The old `arrow_dictionary` DSN parameter has no effect.
+
 ### String Bindings
 
 A `string` binding must be valid UTF-8. Invalid bytes are rejected with an error rather than being sent, because the request is JSON-encoded on the way out and `encoding/json` would silently replace them with U+FFFD. Pass such data as `[]byte` instead.
