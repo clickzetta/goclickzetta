@@ -237,6 +237,27 @@ func TestSleepWithBackoff(t *testing.T) {
 	}
 }
 
+func TestJobPollBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	interval := initialJobPollInterval
+	for _, want := range []time.Duration{50, 100, 200, 400, 800, 1000, 1000} {
+		if interval != want*time.Millisecond {
+			t.Fatalf("poll interval = %v, want %v", interval, want*time.Millisecond)
+		}
+		interval = waitForNextJobPoll(ctx, interval, 0, time.Time{})
+	}
+}
+
+func TestJobPollBackoffRespectsJobTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	waitForNextJobPoll(ctx, time.Second, 1, time.Now().Add(-time.Second))
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("poll wait ignored the already-expired job timeout: %v", err)
+	}
+}
+
 // ==================== TestGetMaxRetries ====================
 
 func TestGetMaxRetries(t *testing.T) {
@@ -434,12 +455,16 @@ func TestRetryGetResult_RunningThenSucceed(t *testing.T) {
 	resp := &execResponse{}
 	id := jobId{ID: "test-running"}
 
+	start := time.Now()
 	result, err := conn.retryGetResult(context.Background(), id, map[string]string{}, 0, resp, 3)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !result.Success {
 		t.Errorf("expected success, got: %s", result.Message)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Errorf("three polls finished in %v, want at least the 50 ms and 100 ms waits", elapsed)
 	}
 }
 
