@@ -291,6 +291,34 @@ func sleepWithBackoff(ctx context.Context, intervalMs int) int {
 	return next
 }
 
+const (
+	initialJobPollInterval = 50 * time.Millisecond
+	maxJobPollInterval     = time.Second
+)
+
+// waitForNextJobPoll backs off normal polling like JDBC. A pending job timeout
+// can shorten this wait so the loop can cancel the job on time.
+func waitForNextJobPoll(ctx context.Context, interval time.Duration, timeout int, startTime time.Time) time.Duration {
+	delay := interval
+	if timeout > 0 {
+		remaining := float64(timeout) - time.Since(startTime).Seconds()
+		if remaining < delay.Seconds() {
+			delay = time.Duration(remaining * float64(time.Second))
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	next := interval * 2
+	if next > maxJobPollInterval {
+		return maxJobPollInterval
+	}
+	return next
+}
+
 func sanitizeResponseText(value *fastjson.Value, maxBytes int) string {
 	if value == nil {
 		return ""
@@ -917,7 +945,7 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 	}
 
 	exceptionRetryCount := 0 // counts network/parsing errors
-	pollIntervalMs := 50
+	pollInterval := initialJobPollInterval
 	exceptionSleepMs := 50
 
 	for {
@@ -1067,8 +1095,7 @@ func (conn *ClickzettaConn) retryGetResultSince(ctx context.Context, id jobId, h
 			}
 		}
 
-		// sleep before next poll
-		time.Sleep(time.Duration(pollIntervalMs) * time.Millisecond)
+		pollInterval = waitForNextJobPoll(ctx, pollInterval, timeout, startTime)
 	}
 }
 
